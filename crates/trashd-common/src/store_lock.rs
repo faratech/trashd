@@ -67,19 +67,26 @@ pub struct RootMutationGuard {
     files: File,
     info: File,
     state: File,
+    device: u64,
 }
 
 /// `fd` if it is a directory owned by `uid` with mode 0700, on `device`
 /// when one is given (EXDEV otherwise).
 fn private_directory(fd: File, uid: u32, device: Option<u64>) -> io::Result<File> {
     let m = fd.metadata()?;
+    check_private(&m, uid, device)?;
+    Ok(fd)
+}
+
+/// `private_directory` for metadata the caller already holds.
+fn check_private(m: &std::fs::Metadata, uid: u32, device: Option<u64>) -> io::Result<()> {
     if !m.is_dir() || m.uid() != uid || m.mode() & 0o777 != 0o700 {
         return Err(io::Error::from_raw_os_error(libc::EACCES));
     }
     if device.is_some_and(|device| m.dev() != device) {
         return Err(io::Error::from_raw_os_error(libc::EXDEV));
     }
-    Ok(fd)
+    Ok(())
 }
 
 /// Open and validate a store directory of the pinned root `dir` (see
@@ -243,12 +250,11 @@ impl RootMutationGuard {
         let name = CString::new(root.as_os_str().as_bytes())?;
         #[cfg(test)]
         validation_probe::run(root, false);
-        let directory = private_directory(
-            open_at(libc::AT_FDCWD, &name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?,
-            uid,
-            None,
-        )?;
-        let device = directory.metadata()?.dev();
+        let directory = open_at(libc::AT_FDCWD, &name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+        // One fstat answers both the validation and the device.
+        let metadata = directory.metadata()?;
+        check_private(&metadata, uid, None)?;
+        let device = metadata.dev();
         // The children are kept open and used for every mutation: checked
         // with one fstatat each and then resolved again by path, a FUSE or
         // NFS server answered the check with a directory and the mutation
@@ -284,7 +290,14 @@ impl RootMutationGuard {
             files,
             info,
             state,
+            device,
         }))
+    }
+
+    /// The device of the root, and so of its files/, info/ and .trashd/,
+    /// which were validated to be on it.
+    pub fn device(&self) -> u64 {
+        self.device
     }
 
     /// The root's path, as given: for messages and for matching entries,

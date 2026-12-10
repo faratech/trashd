@@ -889,43 +889,129 @@ fn resolve_handle_to_path(
     expected_fsid: Fsid,
     mounts: &[WatchedMount],
 ) -> Option<PathBuf> {
-    let candidates = mounts
+    let candidates: Vec<&WatchedMount> = mounts
         .iter()
-        .filter(|(_, fsid)| expected_fsid.is_none() || *fsid == expected_fsid);
+        .filter(|(_, fsid)| expected_fsid.is_none() || *fsid == expected_fsid)
+        .collect();
 
-    // open_by_handle_at requires a mount fd on the same filesystem as the
-    // handle. Open it for this lookup only and re-check its fsid: the path
-    // may have been remounted since the last refresh. Not O_PATH: current
-    // kernels reject O_PATH mount descriptors here with EBADF, which left
-    // every audited path unresolved (#240).
+    // Several mounts of one filesystem (a service's private binds of the
+    // root filesystem, a container's) were each opened for every decode to
+    // compare their devices, all of them held open at once: the window in
+    // which an umount of any of them reports busy. Once their devices are
+    // known to agree, the first one alone is opened, and checked to be the
+    // device it was.
+    if expected_fsid.is_some() && candidates.len() > 1 {
+        let agreed = MOUNT_DEVICES.with_borrow(|known| {
+            let mut devices = candidates.iter().map(|(path, fsid)| {
+                known
+                    .get(path)
+                    .filter(|(known_fsid, _)| known_fsid == fsid)
+                    .map(|(_, device)| *device)
+            });
+            let first = devices.next().flatten()?;
+            devices.all(|device| device == Some(first)).then_some(first)
+        });
+        if let Some(device) = agreed
+            && let Some((mount_fd, opened_device)) = open_mount(candidates[0])
+            && opened_device == device
+        {
+            match decode_on(mount_fd.as_raw_fd(), file_handle_ptr) {
+                Decoded::Path(path) => return path,
+                Decoded::Stale => return None,
+                // Not from this mount: ask them all, as below.
+                Decoded::Unknown => {}
+            }
+        }
+    }
+
     let mut opened: Vec<(std::os::fd::OwnedFd, u64)> = Vec::new();
-    for (path, fsid) in candidates {
-        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-            continue;
-        };
-        #[cfg(test)]
-        MOUNT_OPENS.with(|opens| opens.set(opens.get() + 1));
-        let mount_fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        if mount_fd < 0 {
-            continue;
+    for mount in candidates {
+        if let Some((mount_fd, device)) = open_mount(mount) {
+            MOUNT_DEVICES.with_borrow_mut(|known| {
+                known.insert(mount.0.clone(), (mount.1, device));
+            });
+            opened.push((mount_fd, device));
         }
-        let mount_fd =
-            unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(mount_fd) };
-        if fsid.is_some() && fsid_of_fd(mount_fd.as_raw_fd()) != *fsid {
-            continue;
-        }
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(mount_fd.as_raw_fd(), &mut stat) } != 0 {
-            continue;
-        }
-        opened.push((mount_fd, stat.st_dev));
     }
     decode_among(file_handle_ptr, expected_fsid, &opened)
+}
+
+thread_local! {
+    /// The device each watched mount had when a decode last opened it, with
+    /// the fsid it was watched under. Forgotten when the mount table changes.
+    static MOUNT_DEVICES: std::cell::RefCell<std::collections::HashMap<PathBuf, (Fsid, u64)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn forget_mount_devices() {
+    MOUNT_DEVICES.with_borrow_mut(|known| known.clear());
+}
+
+/// Open a watched mount for one lookup, with its device.
+///
+/// open_by_handle_at requires a mount fd on the same filesystem as the
+/// handle. It is opened for this lookup only and its fsid re-checked: the
+/// path may have been remounted since the last refresh. Not O_PATH: current
+/// kernels reject O_PATH mount descriptors here with EBADF, which left
+/// every audited path unresolved (#240).
+fn open_mount((path, fsid): &WatchedMount) -> Option<(std::os::fd::OwnedFd, u64)> {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    #[cfg(test)]
+    MOUNT_OPENS.with(|opens| opens.set(opens.get() + 1));
+    let mount_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if mount_fd < 0 {
+        return None;
+    }
+    let mount_fd =
+        unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(mount_fd) };
+    if fsid.is_some() && fsid_of_fd(mount_fd.as_raw_fd()) != *fsid {
+        return None;
+    }
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(mount_fd.as_raw_fd(), &mut stat) } != 0 {
+        return None;
+    }
+    Some((mount_fd, stat.st_dev))
+}
+
+/// What one mount made of a handle.
+enum Decoded {
+    /// The object's path, where its link could be read.
+    Path(Option<PathBuf>),
+    /// The object is gone from its filesystem: every other mount of that
+    /// filesystem would say the same (#326).
+    Stale,
+    /// This mount does not know the handle.
+    Unknown,
+}
+
+fn decode_on(mount_fd: RawFd, file_handle_ptr: *const u8) -> Decoded {
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_open_by_handle_at,
+            mount_fd as libc::c_long,
+            file_handle_ptr as libc::c_long,
+            libc::O_RDONLY as libc::c_long | libc::O_PATH as libc::c_long,
+        )
+    };
+    if fd >= 0 {
+        let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))
+            .ok()
+            .map(strip_deleted_suffix);
+        unsafe { libc::close(fd as i32) };
+        return Decoded::Path(path);
+    }
+    // Only an attempted decode has an errno worth reading (#344).
+    if io::Error::last_os_error().raw_os_error() == Some(libc::ESTALE) {
+        Decoded::Stale
+    } else {
+        Decoded::Unknown
+    }
 }
 
 /// Decode a handle on the first of `opened` (mount descriptors whose fsid
@@ -951,26 +1037,10 @@ fn decode_among(
         return None;
     }
     for (mount_fd, _) in opened {
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_open_by_handle_at,
-                mount_fd.as_raw_fd() as libc::c_long,
-                file_handle_ptr as libc::c_long,
-                libc::O_RDONLY as libc::c_long | libc::O_PATH as libc::c_long,
-            )
-        };
-        if fd >= 0 {
-            let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))
-                .ok()
-                .map(strip_deleted_suffix);
-            unsafe { libc::close(fd as i32) };
-            return path;
-        }
-        // The handle's object is gone from its filesystem: every other
-        // mount of that filesystem would fail the same way (#326). Only an
-        // attempted decode has an errno worth reading (#344).
-        if io::Error::last_os_error().raw_os_error() == Some(libc::ESTALE) {
-            break;
+        match decode_on(mount_fd.as_raw_fd(), file_handle_ptr) {
+            Decoded::Path(path) => return path,
+            Decoded::Stale => break,
+            Decoded::Unknown => {}
         }
     }
     None
@@ -1074,12 +1144,26 @@ fn refresh_mounts(
     watched.retain(|(p, _)| live_paths.contains(p));
     subvolumes.retain(|p| live_paths.contains(p));
 
+    forget_mount_devices();
     for mount in &fresh {
         if never_marked(&mount.fstype) {
             continue;
         }
+        // A network filesystem is marked when it appears and not again
+        // while it stays mounted: marking it and reading its fsid ask its
+        // server, and every change of the mount table (a container
+        // starting, an automount) did so for each of them. One dead
+        // hard-mounted server then stopped this single-threaded loop, and
+        // with it the audit of every other filesystem. What that gives up
+        // is the re-arming below for a network filesystem remounted at the
+        // same path between two refreshes.
+        if mounts::served_remotely(&mount.fstype)
+            && marked.iter().any(|(path, _)| path == &mount.path)
+        {
+            continue;
+        }
 
-        // Re-mark EVERY live mount on every refresh tick: f_fsid is stable
+        // Re-mark EVERY other live mount on every refresh tick: f_fsid is stable
         // across unmount/remount of the SAME filesystem, so an identity
         // comparison cannot see a same-fs umount+mount cycle at one path —
         // yet the old fanotify mark died with the old superblock (#122).
@@ -1373,6 +1457,61 @@ mod tests {
         let resolved = resolve_handle_to_path(handle.as_ptr(), fsid, &watched);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(resolved, Some(canonical));
+    }
+
+    // Several mounts of one filesystem: once their devices are known to
+    // agree, a decode opens one of them, until the mount table changes.
+    #[test]
+    fn a_decode_opens_one_mount_of_a_filesystem_mounted_several_times() {
+        use std::os::unix::ffi::OsStrExt;
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("SKIP: open_by_handle_at needs CAP_DAC_READ_SEARCH");
+            return;
+        }
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("handle-binds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let file = dir.join("victim");
+        std::fs::write(&file, b"x").unwrap();
+        let mut handle = vec![0u8; 8 + 128];
+        handle[..4].copy_from_slice(&128u32.to_ne_bytes());
+        let mut mount_id: libc::c_int = 0;
+        let name = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+        let encoded = unsafe {
+            libc::syscall(
+                libc::SYS_name_to_handle_at,
+                libc::AT_FDCWD,
+                name.as_ptr(),
+                handle.as_mut_ptr(),
+                &mut mount_id,
+                0,
+            )
+        };
+        assert_eq!(encoded, 0, "{}", io::Error::last_os_error());
+        let mount = mounts::list_mounts()
+            .into_iter()
+            .map(|m| m.path)
+            .filter(|path| file.starts_with(path))
+            .max_by_key(|path| path.as_os_str().len())
+            .unwrap();
+        let fsid = fsid_of_path(&mount);
+        // A directory of the filesystem stands in for a second mount of it.
+        let watched: Vec<WatchedMount> = vec![(mount, fsid), (dir.clone(), fsid)];
+        let opens = |count: usize| {
+            MOUNT_OPENS.with(|opens| opens.set(0));
+            let resolved = resolve_handle_to_path(handle.as_ptr(), fsid, &watched);
+            assert_eq!(resolved, Some(file.clone()));
+            assert_eq!(MOUNT_OPENS.with(|opens| opens.get()), count);
+        };
+        forget_mount_devices();
+        opens(2);
+        opens(1);
+        opens(1);
+        forget_mount_devices();
+        opens(2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // Regression (#198): the daemon runs as root for every user's deletes; a

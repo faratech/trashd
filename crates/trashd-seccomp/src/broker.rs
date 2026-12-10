@@ -22,6 +22,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 struct Client {
     socket: OwnedFd,
     next: AtomicU32,
+    /// One request and its answer at a time: the supervisor's workers
+    /// share the socket, and a worker that read another's answer dropped
+    /// it as a late one, leaving the other to time out.
+    turn: std::sync::Mutex<()>,
 }
 
 static CLIENT: OnceLock<Client> = OnceLock::new();
@@ -43,6 +47,7 @@ pub fn connect(request: RawFd) -> io::Result<()> {
             // The supervisor owns this inherited descriptor.
             socket: unsafe { OwnedFd::from_raw_fd(request) },
             next: AtomicU32::new(0),
+            turn: std::sync::Mutex::new(()),
         })
         .map_err(|_| io::Error::other("broker already connected"))
 }
@@ -53,6 +58,10 @@ pub fn is_connected() -> bool {
 
 fn request(kind: u32, pid: u32, value: u64) -> io::Result<(Vec<u8>, Option<OwnedFd>)> {
     let client = CLIENT.get().expect("broker connected");
+    let _turn = client
+        .turn
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let socket = client.socket.as_raw_fd();
     // Unique across supervisor generations, which share the socket.
     let id = (u64::from(std::process::id()) << 32)

@@ -23,7 +23,7 @@ pub struct SeccompData {
 }
 
 #[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct SeccompNotif {
     pub id: u64,
     pub pid: u32,
@@ -116,7 +116,7 @@ pub fn respond_continue(fd: i32, id: u64) {
 }
 
 /// Respond with success (val=0, error=0) — syscall is "done", kernel skips it.
-fn respond_success(fd: i32, id: u64) -> io::Result<()> {
+pub(crate) fn respond_success(fd: i32, id: u64) -> io::Result<()> {
     let resp = SeccompNotifResp {
         id,
         val: 0,
@@ -157,7 +157,7 @@ pub fn run_supervisor(fd: i32, broker_fd: i32, ready_fd: i32) -> io::Result<()> 
         signal_ready(ready_fd, false);
         return Err(e);
     }
-    let mut session_state = match SessionState::open() {
+    let session_state = match SessionState::open() {
         Ok(state) => state,
         Err(e) => {
             report!("trashd-exec: supervisor: failed to open trash store: {e}");
@@ -170,6 +170,43 @@ pub fn run_supervisor(fd: i32, broker_fd: i32, ready_fd: i32) -> io::Result<()> 
         }
     };
 
+    signal_ready(ready_fd, true);
+
+    // One delete that takes long (a large file copied to a trash on
+    // another filesystem, a wait for a busy trash lock, a server that does
+    // not answer) used to hold up every other delete of the session: one
+    // loop received, handled and answered them in turn. The listener hands
+    // each notification to one of several receivers, so the other workers
+    // go on. Each has a store, a configuration and a record slot of its
+    // own; what they share is locked across processes anyway. A worker
+    // that cannot start leaves the others, and this thread alone is what
+    // there was before.
+    for slot in 1..crate::inflight::SLOTS {
+        let worker = std::thread::Builder::new()
+            .name(format!("worker-{slot}"))
+            // The main thread's size: tree walks recurse.
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                if let Ok(state) = SessionState::open() {
+                    let _ = serve(fd, state, slot);
+                }
+            });
+        if worker.is_err() {
+            break;
+        }
+    }
+    serve(fd, session_state, 0)
+}
+
+thread_local! {
+    /// The in-flight record slot of this worker (`inflight`).
+    static WORKER_SLOT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// One worker's notification loop: receive, handle, answer. Returns once
+/// the listener is closed or every filtered task has exited.
+fn serve(fd: i32, mut session_state: SessionState, slot: usize) -> io::Result<()> {
+    WORKER_SLOT.set(Some(slot));
     let mut own = OwnComponents::new();
     // Only a privileged supervisor can outrank its targets (#311). An
     // unreadable own status leaves nothing to compare with: protect nobody
@@ -181,7 +218,6 @@ pub fn run_supervisor(fd: i32, broker_fd: i32, ready_fd: i32) -> io::Result<()> 
         None => CredentialGate::Unknown,
     };
     let session = SessionAncestry::discover();
-    signal_ready(ready_fd, true);
 
     loop {
         // Block until a notification arrives
@@ -210,6 +246,10 @@ pub fn run_supervisor(fd: i32, broker_fd: i32, ready_fd: i32) -> io::Result<()> 
         // cadence-limited inside refresh; the store reopens only on change.
         session_state.refresh();
 
+        // Recorded for the watchdog until it is answered: a supervisor
+        // killed in between leaves it for the watchdog to answer.
+        crate::inflight::begin(slot, &notif);
+
         // Handle this notification (fail-safe: any error → CONTINUE). A
         // panic must still answer it: neither the watchdog nor a respawned
         // supervisor can receive a notification already read, so its thread
@@ -228,6 +268,7 @@ pub fn run_supervisor(fd: i32, broker_fd: i32, ready_fd: i32) -> io::Result<()> 
         if handled.is_err() {
             decline(fd, &notif);
         }
+        crate::inflight::end(slot);
         // Retention runs after the target has its answer, never while it
         // waits on its trapped syscall (#319).
         session_state.store().run_deferred_maintenance();
@@ -412,8 +453,11 @@ fn handle_notification(
     // one pathname capture and the same pinned mutation path (#286).
     let capture = capture_protected_path(notif, config, own, session, || {
         let raw = mem::read_arg_path(notif.pid, notif.data.nr, &notif.data.args)?;
-        // Display only: mutation and policy use the pinned parent (#6, #226).
-        let display = mem::resolve_syscall_path(notif.pid, notif.data.nr, &notif.data.args, &raw)?;
+        // Mutation and policy use the pinned parent and the path it has
+        // (#6, #226). The path as the target spelled it was resolved here
+        // too, with a readlink of its cwd or dirfd, for a parameter the
+        // pinned path never read.
+        let display = raw.clone();
         Ok((raw, display))
     });
     let (raw, display) = match capture {
@@ -457,6 +501,11 @@ fn handle_notification(
         store,
     ) {
         Ok(pin::Decision::Trashed) => {
+            // From here a watchdog that answers for this supervisor says
+            // the delete succeeded.
+            if let Some(slot) = WORKER_SLOT.get() {
+                crate::inflight::moved(slot);
+            }
             if respond_success(fd, notif.id).is_err() {
                 // Notification expired (target died) — no harm done
             }
@@ -825,7 +874,7 @@ impl SessionAncestry {
             let mut names = Vec::with_capacity(BYPASS_DEPTH + 1);
             let mut cur = Some(self.orchestrator);
             while let Some(pid) = cur.filter(|_| names.len() <= BYPASS_DEPTH) {
-                let (level, parent) = level_names(pid);
+                let (level, parent) = level_names(pid, None);
                 names.push(level);
                 cur = parent;
             }
@@ -854,14 +903,21 @@ fn process_bypassed(
     if bypass.is_empty() && bypass_paths.is_empty() {
         return false;
     }
-    if !bypass_paths.is_empty()
-        && std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| {
-            bypass_paths
-                .iter()
-                .any(|prefix| exe.to_string_lossy().starts_with(prefix.as_str()))
-        })
-    {
-        return true;
+    // The target's executable answers both lists: it is read once.
+    let mut target_exe = None;
+    if !bypass_paths.is_empty() {
+        target_exe = Some(std::fs::read_link(format!("/proc/{pid}/exe")).ok());
+        if target_exe
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some_and(|exe| {
+                bypass_paths
+                    .iter()
+                    .any(|prefix| exe.to_string_lossy().starts_with(prefix.as_str()))
+            })
+        {
+            return true;
+        }
     }
     if bypass.is_empty() {
         return false;
@@ -874,7 +930,7 @@ fn process_bypassed(
         {
             return session.bypassed_within(BYPASS_DEPTH + 1 - depth, bypass);
         }
-        let (names, parent) = level_names(cur);
+        let (names, parent) = level_names(cur, target_exe.take());
         if names.iter().any(|name| bypass.contains(name)) {
             return true;
         }
@@ -889,9 +945,16 @@ fn process_bypassed(
 /// `pid`'s executable basename and kernel comm, and the parent to examine
 /// next (none at init or on a cycle). One stat read yields comm and parent
 /// together (#302).
-fn level_names(pid: u32) -> (Vec<String>, Option<u32>) {
+///
+/// `known_exe` is the executable link where the caller already read it
+/// (and what that read found).
+fn level_names(
+    pid: u32,
+    known_exe: Option<Option<std::path::PathBuf>>,
+) -> (Vec<String>, Option<u32>) {
     let mut names = Vec::with_capacity(2);
-    if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe"))
+    let exe = known_exe.unwrap_or_else(|| std::fs::read_link(format!("/proc/{pid}/exe")).ok());
+    if let Some(exe) = exe
         && let Some(name) = exe.file_name()
     {
         names.push(name.to_string_lossy().into_owned());

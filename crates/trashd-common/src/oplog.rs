@@ -7,6 +7,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -240,11 +241,34 @@ fn write_log(home: &Path, message: &str) {
     let pid = std::process::id();
     let line = format!("{timestamp} pid={pid} {message}\n");
 
-    let result = open_log_for_append(&path).and_then(|f| append_record(&path, f, &line));
-
-    if let Err(e) = result {
-        crate::report_note(&format!("trashd: failed to write operation log: {e}"));
+    // The handle of the last record is kept for the next one: a batch
+    // `rm`, or a session under the supervisor, opened and closed the log
+    // for every entry it trashed. `append_record` checks before each record
+    // that the handle still is the log at `path`, and reopens one that was
+    // rotated or replaced.
+    thread_local! {
+        static LOG: std::cell::RefCell<Option<(std::path::PathBuf, fs::File)>> =
+            const { std::cell::RefCell::new(None) };
     }
+    let kept = LOG.take().filter(|(known, _)| *known == path);
+    #[cfg(test)]
+    REUSED.set(REUSED.get() + u32::from(kept.is_some()));
+    let result = match kept {
+        Some((_, file)) => Ok(file),
+        None => open_log_for_append(&path),
+    }
+    .and_then(|f| append_record(&path, f, &line));
+
+    match result {
+        Ok(file) => LOG.set(Some((path, file))),
+        Err(e) => crate::report_note(&format!("trashd: failed to write operation log: {e}")),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Records this thread appended through a kept handle.
+    static REUSED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Append `line` through `f`, a descriptor of the log at `path`. Rotation
@@ -253,7 +277,10 @@ fn write_log(home: &Path, message: &str) {
 /// it) is reopened. A stale writer renamed the next generation over `.1`,
 /// deleting the previous one, and wrote into the unlinked inode
 /// (store-metadata-8).
-fn append_record(path: &Path, mut f: fs::File, line: &str) -> io::Result<()> {
+///
+/// Returns the descriptor the record went through, unlocked, for the next
+/// record of this process.
+fn append_record(path: &Path, mut f: fs::File, line: &str) -> io::Result<fs::File> {
     // Writers hold the log for one record. A lock that is not granted in
     // time only skips rotation: the record is never dropped or delayed long.
     const LOG_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -281,10 +308,17 @@ fn append_record(path: &Path, mut f: fs::File, line: &str) -> io::Result<()> {
             // Measured under the lock every rotating writer takes.
             rotate_oversized_log(path, f.metadata()?.len() + line.len() as u64);
         }
-        return f.write_all(line.as_bytes());
+        let written = f.write_all(line.as_bytes());
+        // The handle outlives this record: its lock must not. After a
+        // rotation it is the retired generation's, which the check above
+        // finds out before the next record.
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+        return written.map(|()| f);
     }
     // The log kept changing under us: keep the record without rotating.
-    f.write_all(line.as_bytes())
+    let written = f.write_all(line.as_bytes());
+    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+    written.map(|()| f)
 }
 
 /// Retire the current log as `operations.log.1` (replacing any older
@@ -602,5 +636,45 @@ mod tests {
             let escaped = escape_field_bytes(&[byte]);
             assert!(!escaped.contains('\n') && !escaped.contains('\r'));
         }
+    }
+
+    #[test]
+    fn the_log_handle_is_kept_between_records_and_follows_the_log() {
+        let home = tempfile::tempdir().unwrap();
+        let log = home.path().join(".trashd/operations.log");
+        super::REUSED.set(0);
+        log_purge_in(home.path(), "one");
+        log_purge_in(home.path(), "two");
+        log_purge_in(home.path(), "three");
+        assert_eq!(super::REUSED.get(), 2);
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 3);
+        // The kept handle holds no lock between records.
+        let other = std::fs::File::open(&log).unwrap();
+        assert_eq!(
+            unsafe {
+                libc::flock(
+                    std::os::fd::AsRawFd::as_raw_fd(&other),
+                    libc::LOCK_EX | libc::LOCK_NB,
+                )
+            },
+            0
+        );
+        drop(other);
+        // Another writer rotated the log: the next record goes to the new
+        // one, not into the retired file the handle still names.
+        let retired = home.path().join(".trashd/operations.log.1");
+        std::fs::rename(&log, &retired).unwrap();
+        log_purge_in(home.path(), "four");
+        assert_eq!(
+            std::fs::read_to_string(&retired).unwrap().lines().count(),
+            3
+        );
+        let current = std::fs::read_to_string(&log).unwrap();
+        assert!(current.contains("four") && current.lines().count() == 1);
+        // Another home's log is another file.
+        let second = tempfile::tempdir().unwrap();
+        log_purge_in(second.path(), "elsewhere");
+        log_purge_in(home.path(), "five");
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
     }
 }

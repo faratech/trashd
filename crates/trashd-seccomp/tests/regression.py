@@ -347,6 +347,19 @@ for row in sys.stdin:
         print(json.dumps(thread.native_id), flush=True)
         thread.join()
         continue
+    elif mode == "background-unlink":
+        # Report the deleting thread and go on: its unlink reports itself.
+        def background():
+            try:
+                os.unlink(path)
+                result = "ok"
+            except OSError as error:
+                result = errno.errorcode[error.errno]
+            print(json.dumps(result), flush=True)
+        thread = threading.Thread(target=background)
+        thread.start()
+        print(json.dumps(thread.native_id), flush=True)
+        continue
     elif mode == "orphans":
         # Adopted orphans each cost the keeper a descriptor.
         for _ in range(int(os.path.basename(path))):
@@ -459,8 +472,17 @@ def privilege_fallback():
 def run():
     require_sandbox()
     assert BIN.is_file() and PRELOAD.is_file(), "build seccomp + preload before creating sandbox"
+    # A second filesystem of the test user's own, for a trash other than
+    # the home one. Mounted while still root, inside the sandbox.
+    second = None
     if os.geteuid() == 0:
         privilege_fallback()
+        second = Path("/second-filesystem")
+        second.mkdir(exist_ok=True)
+        if LIBC.mount(b"trashd-test-second", os.fsencode(second), b"tmpfs", 0, b"mode=755") == 0:
+            os.chown(second, 65534, 65534)
+        else:
+            second = None
         os.environ.update(HOME="/home/nobody", XDG_DATA_HOME="/home/nobody/.local/share", XDG_CONFIG_HOME="/home/nobody/.config")
         os.setgroups([])
         os.setgid(65534)
@@ -930,6 +952,96 @@ def run():
             finally:
                 stop(process)
         print("PASS: failover hands queued deletes to the replacement", flush=True)
+
+        def in_delete(target, thread):
+            try:
+                return Path(f"/proc/{target}/task/{thread}/syscall").read_text().split()[0] in ("35", "87", "263")
+            except (OSError, IndexError):
+                return False
+
+        # A supervisor killed while it handles a delete had dequeued its
+        # notification: neither the watchdog nor the replacement can receive
+        # it again, and the delete waited until its process was killed. The
+        # watchdog answers it from the supervisor's own record.
+        import fcntl
+        with (fixture / "inflight.log").open("w") as log:
+            process = launch(protected_env, log)
+            try:
+                target, active = line(process)
+                assert active == "1"
+                _, watchdog, supervisor = protection(process, target)
+                delete(process, work, data, "unlink", "inflight-first.txt")
+                # A busy trash: the delete stays in a worker's hands.
+                busy = open(data / "Trash/.trashd/store.lock", "r+")
+                fcntl.flock(busy, fcntl.LOCK_EX)
+                path = work / "inflight.txt"
+                path.write_bytes(b"in a dead supervisor's hands\n")
+                process.stdin.write(json.dumps(["blocked-unlink", str(path)]) + "\n"); process.stdin.flush()
+                thread = line(process)
+                wait_until(lambda: in_delete(target, thread), "trapped unlink")
+                time.sleep(0.5)
+                os.kill(supervisor, signal.SIGKILL)
+                assert line(process) == "ok", "the delete was never answered"
+                # Nothing had been moved: the delete was handed back, and
+                # with no preload the kernel ran it.
+                assert not path.exists()
+                assert not recovery_records(data, path)
+                fcntl.flock(busy, fcntl.LOCK_UN)
+                busy.close()
+                wait_until(lambda: children(watchdog) and children(watchdog)[0] != supervisor, "replacement")
+                delete(process, work, data, "unlink", "inflight-after.txt")
+                process.stdin.write(json.dumps(["exit", ""]) + "\n"); process.stdin.flush()
+                assert process.wait(timeout=5) == 0
+            finally:
+                stop(process)
+        print("PASS: the watchdog answers a delete its dead supervisor had received", flush=True)
+
+        # One delete that waits (here for the busy trash of another
+        # filesystem) does not hold up the session's other deletes: they
+        # used to be handled strictly one after the other.
+        other = second
+        if other is None:
+            print("SKIP: waiting deletes (no second filesystem in the sandbox)", flush=True)
+        else:
+            import shutil
+            topdir = other / f".Trash-{os.geteuid()}"
+            assert not topdir.exists(), topdir
+            for part in (topdir, topdir / "files", topdir / "info", topdir / ".trashd"):
+                part.mkdir(mode=0o700)
+            lock = topdir / ".trashd/store.lock"
+            lock.touch(mode=0o600)
+            try:
+                with (fixture / "workers.log").open("w") as log:
+                    process = launch(protected_env, log)
+                    try:
+                        target, active = line(process)
+                        assert active == "1"
+                        busy = open(lock, "r+")
+                        fcntl.flock(busy, fcntl.LOCK_EX)
+                        slow = other / "slow.txt"
+                        slow.write_bytes(b"waits for its trash\n")
+                        process.stdin.write(json.dumps(["background-unlink", str(slow)]) + "\n"); process.stdin.flush()
+                        thread = line(process)
+                        wait_until(lambda: in_delete(target, thread), "trapped unlink")
+                        time.sleep(0.3)
+                        started = time.monotonic()
+                        delete(process, work, data, "unlink", "workers-fast.txt")
+                        waited = time.monotonic() - started
+                        assert waited < 5, f"a waiting delete held up another for {waited:.1f}s"
+                        assert slow.exists(), "the waiting delete did not wait"
+                        fcntl.flock(busy, fcntl.LOCK_UN)
+                        busy.close()
+                        assert line(process) == "ok"
+                        assert not slow.exists()
+                        assert any(b"slow.txt" in info.read_bytes() for info in (topdir / "info").glob("*.trashinfo")), \
+                            "the waiting delete was not trashed"
+                        process.stdin.write(json.dumps(["exit", ""]) + "\n"); process.stdin.flush()
+                        assert process.wait(timeout=5) == 0
+                    finally:
+                        stop(process)
+            finally:
+                shutil.rmtree(topdir, ignore_errors=True)
+            print("PASS: a delete that waits does not hold up the others", flush=True)
 
         # seccomp-orch-2: at its descriptor limit (one per adopted orphan)
         # the keeper still answers the supervisor; a request used to carry a

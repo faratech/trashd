@@ -29,6 +29,7 @@ macro_rules! report {
 
 mod broker;
 mod filter;
+mod inflight;
 mod landlock;
 mod mem;
 mod pin;
@@ -122,6 +123,7 @@ fn wrap(command: &[OsString], preserve_privileges: bool, signals: &SignalWait) -
     if keeper == 0 {
         // --- KEEPER ---
         drop(wrapper_end);
+        signals.ignore_stops_in_keeper();
         let mut parent = Parent::attached(keeper_end);
         let report = match run(command, preserve_privileges, signals, &mut parent) {
             Ok(status) => Report::Exited(status),
@@ -530,6 +532,10 @@ fn run(
     // Keep permission tracking outside the target address space, shared by
     // every worker generation before the target can start restricting itself.
     landlock::initialize()?;
+    // Likewise what a supervisor is handling, for its watchdog. Without
+    // the mapping nothing is recorded and a dead supervisor's notification
+    // waits as it always did.
+    let _ = inflight::initialize();
 
     // fork duplicates the listener reference; the parent drops its copy
     // once the watchdog has started the supervisor.
@@ -796,7 +802,17 @@ struct SignalWait {
     fd: OwnedFd,
     old: libc::sigset_t,
     old_sigchld: libc::sigaction,
+    /// The inherited dispositions of `KEEPER_IGNORED_STOPS`, once the
+    /// keeper ignores them.
+    old_stops: std::cell::Cell<Option<[libc::sighandler_t; 3]>>,
 }
+
+/// The terminal's stop signals. The keeper brokers every delete of the
+/// session: stopped (a `kill -TSTP` of its group, or a diagnostic it writes
+/// from the background under `stty tostop`) while the command runs on,
+/// each delete waited out the broker's timeout and was then declined,
+/// which without the preload is a real delete.
+const KEEPER_IGNORED_STOPS: [libc::c_int; 3] = [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU];
 
 impl SignalWait {
     fn new() -> io::Result<Self> {
@@ -829,6 +845,7 @@ impl SignalWait {
                 fd: OwnedFd::from_raw_fd(fd),
                 old,
                 old_sigchld,
+                old_stops: std::cell::Cell::new(None),
             })
         }
     }
@@ -837,9 +854,26 @@ impl SignalWait {
     /// the wrapper. Call last before exec: pending signals are delivered here.
     fn restore_for_exec(&self) {
         unsafe {
+            if let Some(old) = self.old_stops.take() {
+                for (signal, disposition) in KEEPER_IGNORED_STOPS.into_iter().zip(old) {
+                    libc::signal(signal, disposition);
+                }
+            }
             libc::sigaction(libc::SIGCHLD, &self.old_sigchld, std::ptr::null_mut());
             libc::pthread_sigmask(libc::SIG_SETMASK, &self.old, std::ptr::null_mut());
         }
+    }
+
+    /// The keeper is never stopped from the terminal (see
+    /// `KEEPER_IGNORED_STOPS`); the wrapper still is, so the shell sees its
+    /// job stop. `restore_for_exec` gives the command the inherited
+    /// dispositions back.
+    fn ignore_stops_in_keeper(&self) {
+        if self.old_stops.get().is_some() {
+            return;
+        }
+        let old = KEEPER_IGNORED_STOPS.map(|signal| unsafe { libc::signal(signal, libc::SIG_IGN) });
+        self.old_stops.set(Some(old));
     }
 
     /// Internal workers (watchdog, supervisor) never inherit the wrapper's
@@ -1624,6 +1658,24 @@ mod tests {
             assert!(start.elapsed() < std::time::Duration::from_secs(2));
             assert_eq!(child.0, 0);
         });
+    }
+
+    // The keeper is not stopped from the terminal, and the command gets
+    // the dispositions the wrapper inherited.
+    #[test]
+    fn keeper_ignores_terminal_stops_until_exec() {
+        let disposition = |signal| unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, std::ptr::null(), &mut action);
+            action.sa_sigaction
+        };
+        let inherited = KEEPER_IGNORED_STOPS.map(disposition);
+        let signals = SignalWait::new().unwrap();
+        signals.ignore_stops_in_keeper();
+        signals.ignore_stops_in_keeper();
+        assert_eq!(KEEPER_IGNORED_STOPS.map(disposition), [libc::SIG_IGN; 3]);
+        signals.restore_for_exec();
+        assert_eq!(KEEPER_IGNORED_STOPS.map(disposition), inherited);
     }
 
     #[test]

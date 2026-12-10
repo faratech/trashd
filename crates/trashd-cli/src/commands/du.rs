@@ -3,7 +3,7 @@ use colored::Colorize;
 use trashd_common::TrashStore;
 
 pub fn run(store: &TrashStore, top: usize) {
-    let mut entries = match store.list_for_query(|_| true) {
+    let entries = match store.list_for_query(|_| true) {
         Ok(e) => e,
         Err(e) => fatal_untrusted(e),
     };
@@ -15,15 +15,7 @@ pub fn run(store: &TrashStore, top: usize) {
 
     let total_count = entries.len();
     let total = saturating_total_size(entries.iter().filter_map(|e| e.info.size));
-    // Only the top-N rows are shown: partition in O(N) instead of a full
-    // O(N log N) sort, then sort just the shown prefix.
-    if top > 0 && entries.len() > top {
-        entries.select_nth_unstable_by(top - 1, |a, b| {
-            b.info.size.unwrap_or(0).cmp(&a.info.size.unwrap_or(0))
-        });
-        entries.truncate(top);
-    }
-    entries.sort_by_key(|b| std::cmp::Reverse(b.info.size.unwrap_or(0)));
+    let entries = largest_first(entries, top, |entry| entry.info.size.unwrap_or(0));
 
     with_buffered_stdout(|out| {
         writeln!(
@@ -56,4 +48,41 @@ pub fn run(store: &TrashStore, top: usize) {
         }
         writeln!(out, "\n{}: {}", "Total".bold(), format_size(total))
     });
+}
+
+/// The `top` largest of `items` (all of them for 0), largest first, and
+/// among equals in the order they were listed, which is newest first.
+/// Only the shown rows are sorted: the rest is partitioned off in O(N).
+/// The partition alone left equal sizes in an arbitrary order, so a trash
+/// of same-sized entries showed whichever five it happened to keep.
+fn largest_first<T>(items: Vec<T>, top: usize, size: impl Fn(&T) -> u64) -> Vec<T> {
+    let mut ranked: Vec<(usize, T)> = items.into_iter().enumerate().collect();
+    let rank = |(listed, item): &(usize, T)| (std::cmp::Reverse(size(item)), *listed);
+    if top > 0 && ranked.len() > top {
+        ranked.select_nth_unstable_by_key(top - 1, rank);
+        ranked.truncate(top);
+    }
+    ranked.sort_by_key(rank);
+    ranked.into_iter().map(|(_, item)| item).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::largest_first;
+
+    #[test]
+    fn equal_sizes_keep_their_listing_order() {
+        // (size, name), listed newest first.
+        let listed: Vec<(u64, u32)> = (0..6000).map(|i| (64, i)).collect();
+        let shown = largest_first(listed.clone(), 5, |item| item.0);
+        assert_eq!(shown, &listed[..5]);
+        let mut mixed = listed;
+        mixed[4000].0 = 900;
+        mixed[17].0 = 900;
+        mixed[5999].0 = 70;
+        let shown = largest_first(mixed.clone(), 4, |item| item.0);
+        assert_eq!(shown, [(900, 17), (900, 4000), (70, 5999), (64, 0)]);
+        // Everything, when no limit is asked for.
+        assert_eq!(largest_first(mixed, 0, |item| item.0).len(), 6000);
+    }
 }

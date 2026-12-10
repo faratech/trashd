@@ -14,22 +14,18 @@ pub fn run(store: &TrashStore, older: Option<&str>, dry_run: bool, yes: bool) {
     };
 
     if dry_run {
-        let entries = match store.list(None) {
+        // The selection the real run makes: its own age test also showed
+        // entries whose sidecar cannot be parsed, which `--older` never
+        // deletes, and statted every young entry's data to discard it.
+        let entries = match store.entries_older_than(days) {
             Ok(e) => e,
             Err(e) => fatal_untrusted(e),
         };
 
-        let now = chrono::Local::now();
         let mut count = 0usize;
         let mut total_size = 0u64;
 
         for entry in &entries {
-            if let Some(d) = days {
-                let age = now.signed_duration_since(entry.info.deletion_date);
-                if age.num_days() < d as i64 {
-                    continue;
-                }
-            }
             count += 1;
             // Saturating: a crafted X-Trashd-Size can be u64::MAX (#255).
             total_size = total_size.saturating_add(entry.info.size.unwrap_or(0));

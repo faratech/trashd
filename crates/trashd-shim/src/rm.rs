@@ -310,6 +310,9 @@ fn main() -> ExitCode {
         return passthrough();
     }
 
+    // One invocation judges many operands of the same few directories.
+    trashd_common::config::reuse_local_policy(std::time::Duration::from_millis(250));
+
     let store = match TrashStore::open_with_config(config) {
         Ok(s) => s,
         Err(e) => {

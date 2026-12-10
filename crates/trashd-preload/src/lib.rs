@@ -139,7 +139,7 @@ struct RetentionConfig {
 
 /// Per-directory `.trashd.toml` overrides (mirrors trashd-common's LocalConfig)
 /// so the preload makes the same decision as the CLI/seccomp layers.
-#[derive(Debug, Deserialize, Default)]
+#[derive(Clone, Debug, Deserialize, Default)]
 struct LocalConfig {
     #[serde(default)]
     never_trash: Vec<String>,
@@ -147,33 +147,38 @@ struct LocalConfig {
     only_trash: Vec<String>,
 }
 
+/// The built-in exclusions. Configuration only ever adds to them (see
+/// `merge`), so a path one of them matches is excluded whatever the files
+/// say: `globally_excluded` answers for it without loading them.
+const DEFAULT_NEVER_TRASH: [&str; 22] = [
+    "/tmp/*",
+    "/var/tmp/*",
+    "/var/cache/*",
+    "/proc/*",
+    "/sys/*",
+    "/dev/*",
+    "/run/*",
+    "*.o",
+    "*.pyc",
+    "*.class",
+    "*.lock",
+    "*.pid",
+    "*.sock",
+    "*.socket",
+    "*.tmp",
+    "*.swp",
+    "*~",
+    "__pycache__/*",
+    "node_modules/*",
+    "target/debug/*",
+    "target/release/*",
+    "*/.git/*",
+];
+
 impl Default for PreloadConfig {
     fn default() -> Self {
         Self {
-            never_trash: vec![
-                "/tmp/*".into(),
-                "/var/tmp/*".into(),
-                "/var/cache/*".into(),
-                "/proc/*".into(),
-                "/sys/*".into(),
-                "/dev/*".into(),
-                "/run/*".into(),
-                "*.o".into(),
-                "*.pyc".into(),
-                "*.class".into(),
-                "*.lock".into(),
-                "*.pid".into(),
-                "*.sock".into(),
-                "*.socket".into(),
-                "*.tmp".into(),
-                "*.swp".into(),
-                "*~".into(),
-                "__pycache__/*".into(),
-                "node_modules/*".into(),
-                "target/debug/*".into(),
-                "target/release/*".into(),
-                "*/.git/*".into(),
-            ],
+            never_trash: DEFAULT_NEVER_TRASH.map(String::from).to_vec(),
             only_trash: Vec::new(),
             bypass_processes: vec![
                 "apt".into(),
@@ -877,7 +882,10 @@ fn sanitize_patterns(list: Vec<String>, what: &str) -> Vec<String> {
 /// an ancestor's narrower whitelist would turn "trash it" into a REAL delete
 /// (#136), and the preload protects exactly the daemon/cron processes that
 /// have no other layer.
-fn load_local_config(path: &Path) -> Option<LocalConfig> {
+///
+/// `parent` is the open directory the entry is in, where the hook pinned
+/// one: the files are then looked for relative to it.
+fn load_local_config(path: &Path, parent: Option<libc::c_int>) -> Option<LocalConfig> {
     // The walk runs on EVERY hooked call (the common crate loads config once
     // at store open; the preload has no such cache), so the warning must be
     // once-per-process: a broken config in a hot path would otherwise print
@@ -889,18 +897,38 @@ fn load_local_config(path: &Path) -> Option<LocalConfig> {
         }
     };
     let mut dir = path.parent()?;
+    // How many levels above `parent` the directory asked about is.
+    let mut above = 0usize;
     loop {
         // Only a regular file the deleting user (or root) owns and nobody
         // else can write is policy; it is read without following symlinks
         // or blocking, and diagnostics never echo its content (#198, #207).
         let cfg_path = dir.join(".trashd.toml");
-        match local_trust::read_local_config(dir) {
+        // The policy parsed last, if this is its file: unchanged, it is
+        // not read and parsed again. The record is only tried for, like
+        // the other short-lived answers here: without it the file is read.
+        type Parsed = (PathBuf, local_trust::PolicyVersion, LocalConfig);
+        static PARSED: std::sync::Mutex<Option<Parsed>> = std::sync::Mutex::new(None);
+        let parsed = PARSED.try_lock().ok().and_then(|parsed| {
+            parsed
+                .as_ref()
+                .filter(|(file, _, _)| *file == cfg_path)
+                .map(|(_, version, local)| (*version, local.clone()))
+        });
+        let at = parent.map(|parent| (parent, above));
+        above += 1;
+        match local_trust::read_local_config(dir, parsed.as_ref().map(|(version, _)| version), at) {
             local_trust::LocalConfigFile::Absent => {}
+            local_trust::LocalConfigFile::Unchanged => {
+                #[cfg(test)]
+                tests::note_policy_reused();
+                return parsed.map(|(_, local)| local);
+            }
             local_trust::LocalConfigFile::Ignored(reason) => {
                 warn(format!("ignoring {}: it {reason}", cfg_path.display()));
                 return None;
             }
-            local_trust::LocalConfigFile::Content(content) => {
+            local_trust::LocalConfigFile::Content(content, version) => {
                 let mut local = match toml::from_str::<LocalConfig>(&content) {
                     Ok(local) => local,
                     Err(e) => {
@@ -914,6 +942,9 @@ fn load_local_config(path: &Path) -> Option<LocalConfig> {
                 };
                 local.never_trash = sanitize_patterns(local.never_trash, "never_trash");
                 local.only_trash = sanitize_patterns(local.only_trash, "only_trash");
+                if let Ok(mut parsed) = PARSED.try_lock() {
+                    *parsed = Some((cfg_path, version, local.clone()));
+                }
                 return Some(local);
             }
         }
@@ -925,6 +956,14 @@ fn load_local_config(path: &Path) -> Option<LocalConfig> {
 /// before inode metadata, trash-root or local-policy walks (#285).
 fn globally_excluded(path: &Path) -> bool {
     let s = path.to_string_lossy();
+    // Before the configuration: a compiler driver or a script that only
+    // ever removes temporary files, objects and the like read and parsed
+    // two TOML files to learn what the built-in list already said.
+    if DEFAULT_NEVER_TRASH.iter().any(|p| pattern_matches(p, &s)) {
+        return true;
+    }
+    #[cfg(test)]
+    tests::note_config_consulted();
     config().never_trash.iter().any(|p| pattern_matches(p, &s))
 }
 
@@ -932,11 +971,11 @@ fn globally_excluded(path: &Path) -> bool {
 /// trash internals and bypassed processes. Keep the nearest local policy
 /// fresh on every call, including local whitelist precedence over the
 /// global whitelist.
-fn policy_skips(path: &Path) -> bool {
+fn policy_skips(path: &Path, parent: Option<libc::c_int>) -> bool {
     let s = path.to_string_lossy();
     let cfg = config();
     // Per-directory .trashd.toml overrides (same precedence as trashd-common).
-    if let Some(local) = load_local_config(path) {
+    if let Some(local) = load_local_config(path, parent) {
         if !local.never_trash.is_empty() && local.never_trash.iter().any(|p| pattern_matches(p, &s))
         {
             return true;
@@ -1136,6 +1175,32 @@ fn trash_dir_for(
         if fs::metadata(&mountpoint).map(|meta| meta.dev()).ok() != Some(file_dev) {
             return prepared_home_trash(home_trash, uid, now);
         }
+        // A mount whose topdir stores could not be used a moment ago (a
+        // root its user may not write, a read-only one) is not asked
+        // again for each file: every delete on it tried to lock and then
+        // to create both candidates before it went to the home trash.
+        // Like the other short-lived answers here, the record is only
+        // tried for: without it the candidates are tried as before.
+        type Unusable = (PathBuf, u32, std::time::Instant);
+        static UNUSABLE: std::sync::Mutex<Option<Unusable>> = std::sync::Mutex::new(None);
+        #[cfg(test)]
+        let remembered = tests::mount_table_kept();
+        #[cfg(not(test))]
+        let remembered = true;
+        let moment = std::time::Instant::now();
+        if remembered
+            && UNUSABLE.try_lock().is_ok_and(|unusable| {
+                unusable.as_ref().is_some_and(|(mount, owner, at)| {
+                    *mount == mountpoint
+                        && *owner == uid
+                        && moment.saturating_duration_since(*at) < std::time::Duration::from_secs(1)
+                })
+            })
+        {
+            #[cfg(test)]
+            tests::note_mount_table(true);
+            return prepared_home_trash(home_trash, uid, now);
+        }
         let topdir = |root: PathBuf| match lock_store(&root, uid) {
             Ok(guard) => Ok(Some(SelectedStore {
                 root,
@@ -1164,6 +1229,9 @@ fn trash_dir_for(
             && let Some(selected) = topdir(mountpoint.join(format!(".Trash-{uid}")))?
         {
             return Ok(selected);
+        }
+        if remembered && let Ok(mut unusable) = UNUSABLE.try_lock() {
+            *unusable = Some((mountpoint, uid, moment));
         }
     }
 
@@ -1655,10 +1723,46 @@ fn find_mount_point(path: &Path) -> Option<(PathBuf, bool)> {
     // verbatim and a UTF-8 read would fail on a single such mount point —
     // silently losing the trash location for EVERY filesystem.
     // This thread's table: a thread can have a mount namespace of its own.
-    let content = fs::read("/proc/thread-self/mounts")
-        .or_else(|_| fs::read("/proc/mounts"))
-        .ok()?;
-    mount_point_in(&content, &abs, unsafe { libc::geteuid() })
+    //
+    // The table is kept for a second, as trashd-common keeps its own
+    // (`mounts::list_mounts`), by mount namespace: every delete of a file
+    // off the home trash's device read it again, a dozen reads where many
+    // filesystems are mounted. A filesystem mounted meanwhile resolves to
+    // the mount it covers, whose device is not the file's, so the caller
+    // uses the home trash. The lock is only tried: without it (held by
+    // another thread, or by one that no longer exists after a fork) the
+    // table is read as before.
+    type Table = (std::time::Instant, u64, Vec<u8>);
+    static TABLE: std::sync::Mutex<Option<Table>> = std::sync::Mutex::new(None);
+    let uid = unsafe { libc::geteuid() };
+    let read = || {
+        fs::read("/proc/thread-self/mounts")
+            .or_else(|_| fs::read("/proc/mounts"))
+            .ok()
+    };
+    let namespace = fs::metadata("/proc/thread-self/ns/mnt")
+        .map(|meta| meta.ino())
+        .ok();
+    // Unit tests mount and look at once: they keep no table unless they
+    // ask to.
+    #[cfg(test)]
+    let namespace = namespace.filter(|_| tests::mount_table_kept());
+    let (Some(namespace), Ok(mut table)) = (namespace, TABLE.try_lock()) else {
+        return mount_point_in(&read()?, &abs, uid);
+    };
+    let now = std::time::Instant::now();
+    let fresh = table.as_ref().is_some_and(|(at, known, _)| {
+        *known == namespace
+            && now.saturating_duration_since(*at) < std::time::Duration::from_secs(1)
+    });
+    if !fresh {
+        *table = None;
+        *table = Some((now, namespace, read()?));
+    }
+    #[cfg(test)]
+    tests::note_mount_table(fresh);
+    let (_, _, content) = table.as_ref()?;
+    mount_point_in(content, &abs, uid)
 }
 
 /// `find_mount_point` of the absolute `abs` in the mount table `content`,
@@ -1863,6 +1967,34 @@ impl Drop for StagedCopy {
     }
 }
 
+/// Stage the regular file `name` of the pinned directory `parent` as a hard
+/// link named `stage` in the store's state directory, instead of a copy,
+/// where both are on one filesystem and the link is allowed
+/// (`protected_hardlinks` refuses a file its user neither owns nor may
+/// write). The link must be the inode the hook examined. None where there
+/// is no such link: the caller copies.
+fn link_regular_stage(
+    (parent, name): (libc::c_int, &CStr),
+    (state, stage): (&fs::File, &CStr),
+    expected: (u64, u64),
+    created: &mut Option<(u64, u64)>,
+) -> Option<fs::Metadata> {
+    if unsafe { libc::linkat(parent, name.as_ptr(), state.as_raw_fd(), stage.as_ptr(), 0) } != 0 {
+        return None;
+    }
+    match fdops::metadata_nofollow_at(state.as_raw_fd(), stage) {
+        Ok(staged) if staged.is_file() && (staged.dev(), staged.ino()) == expected => {
+            *created = Some(expected);
+            Some(staged)
+        }
+        // Another file took the name meanwhile: the copy decides.
+        _ => {
+            let _ = fdops::unlink_at(state.as_raw_fd(), stage, 0);
+            None
+        }
+    }
+}
+
 /// Copy the regular file `name` in the pinned directory `parent` with a
 /// race-hardened source open (see try_trash's cross-device branch). The
 /// destination is created exclusively.
@@ -1914,7 +2046,7 @@ fn copy_regular_verified(
         .map_err(|error| CopyError::Keep(error.raw_os_error().unwrap_or(libc::EIO)))?;
     copy_xattrs(&input, &output, nosuid);
     if let Err(error) = apply_copy_times(&output, &m) {
-        log_preload(&format!("the trashed copy keeps no timestamps: {error}"));
+        log_preload_with(|| format!("the trashed copy keeps no timestamps: {error}"));
     }
     let synced = output.sync_all();
     #[cfg(test)]
@@ -2149,6 +2281,31 @@ fn read_link_at(dir: libc::c_int, name: &CStr) -> io::Result<CString> {
     }
 }
 
+/// Make a published copy's name in files/, its sidecar and the sidecar's
+/// name in info/ durable, as the store does before it retires a
+/// cross-device source (`sync_new_sidecar`). The copy's data was synced
+/// when it was staged; without these a crash after the source's unlink
+/// reached the disk could leave no files/ entry (the only copy lost) or no
+/// sidecar (an orphan without its original path).
+fn sync_published_entry(guard: &store_lock::RootMutationGuard, sidecar: &CStr) -> io::Result<()> {
+    guard.files().sync_all()?;
+    let fd = unsafe {
+        libc::openat(
+            guard.info().as_raw_fd(),
+            sidecar.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let sidecar = unsafe { fs::File::from_raw_fd(fd) };
+    sidecar.sync_data()?;
+    #[cfg(test)]
+    tests::race_probe(tests::Race::Durable);
+    guard.info().sync_all()
+}
+
 /// Consume the guard so publication stays locked through source retirement
 /// and rollback (#382). A changed source must return an error: NotTrashed
 /// would ask the hook to permanently delete the replacement.
@@ -2165,9 +2322,12 @@ fn retire_copied_source(
     let current = fdops::metadata_nofollow_at(operand.parent.fd(), &operand.name);
     let result = match current {
         Ok(current) if same_copy_source(source, &current) => {
-            #[cfg(test)]
-            tests::race_probe(tests::Race::Retire);
-            unlink()
+            // Once the source is gone the trash holds the only copy.
+            sync_published_entry(&_guard, &store_name(info_path)).and_then(|()| {
+                #[cfg(test)]
+                tests::race_probe(tests::Race::Retire);
+                unlink()
+            })
         }
         _ => Err(io::Error::from_raw_os_error(libc::EBUSY)),
     };
@@ -2522,6 +2682,31 @@ fn trash_entry(
     // NFS server answered once the lock had checked them, and root's copy
     // landed in /etc/sudoers.d (security-2).
     let (files, info) = (guard.files(), guard.info());
+    // What is never copied (see below: a directory, a FIFO, a socket, a
+    // device) and is on another mount than the store cannot be moved
+    // there either: rename(2) never crosses mounts. It need not claim an
+    // id, write a sidecar and try the move to find that out. Every rmdir
+    // of an emptied directory off the store's filesystem did, and each
+    // claim created and removed a file in info/, which desktop trash
+    // monitors watch. The device alone does not say so: a btrfs subvolume
+    // and an overlayfs file report one of their own and still move within
+    // their mount. It is only what makes the mounts worth asking about.
+    let kind = meta.file_type();
+    let never_copied = kind.is_dir()
+        || kind.is_fifo()
+        || kind.is_socket()
+        || kind.is_block_device()
+        || kind.is_char_device();
+    if never_copied
+        && meta.dev() != guard.device()
+        && let Some(here) = mounts::mount_id_at(parent, name, 0)
+        && let Some(there) = mounts::mount_id_at(files.as_raw_fd(), c"", libc::AT_EMPTY_PATH)
+        && here != there
+    {
+        #[cfg(test)]
+        tests::note_unclaimed_directory();
+        return (TrashAttempt::NotTrashed, None);
+    }
     let mut attempts = 0;
     let (info_path, dest, target, info_name, claim, rename_error) = loop {
         let (id, info_path, mut info_file) =
@@ -2563,15 +2748,18 @@ fn trash_entry(
                 return (TrashAttempt::Error(libc::EINVAL), None);
             }
         };
-        let moved = fdops::rename_noreplace_at(parent, name, files.as_raw_fd(), &target);
+        #[cfg(test)]
+        let faulted = tests::move_fault();
+        #[cfg(not(test))]
+        let faulted: Option<libc::c_int> = None;
+        let moved = match faulted {
+            Some(errno) => Err(io::Error::from_raw_os_error(errno)),
+            None => fdops::rename_noreplace_at(parent, name, files.as_raw_fd(), &target),
+        };
         if moved.is_ok() {
             // A concurrent purge may have stripped the sidecar while the data was
             // absent mid-move; a completed move must never land as an orphan (#169).
-            log_preload(&format!(
-                "trashed: {} -> {}",
-                path.display(),
-                dest.display()
-            ));
+            log_preload_with(|| format!("trashed: {} -> {}", path.display(), dest.display()));
             return (
                 TrashAttempt::Trashed,
                 Some((dest.clone(), info_path.clone())),
@@ -2630,7 +2818,7 @@ fn trash_entry(
                     retire_source(operand)
                 });
             if result == TrashAttempt::Trashed {
-                log_preload(&format!("trashed (cross-dev symlink): {}", path.display()));
+                log_preload_with(|| format!("trashed (cross-dev symlink): {}", path.display()));
             }
             return located(result, &dest, &info_path);
         }
@@ -2674,13 +2862,28 @@ fn trash_entry(
         drop(guard);
         // Losing the files/<id> race at publication falls back like any
         // other copy failure; unlink never fails with EEXIST (#225).
-        let published = copy_regular_verified(
+        // On the store's own filesystem the file needs no copy: it is here
+        // because the move's RENAME_NOREPLACE is not supported (NFS, 9p,
+        // FUSE without rename2), and a hard link is as exclusive. Each
+        // delete read and wrote the whole file there, and one its user may
+        // unlink but not read failed with EACCES.
+        let linked = link_regular_stage(
             (parent, name),
             (&staged.state, &staged.stage),
-            expect_dev,
-            expect_ino,
+            (expect_dev, expect_ino),
             &mut created,
-        )
+        );
+        let was_linked = linked.is_some();
+        let published = match linked {
+            Some(source) => Ok(source),
+            None => copy_regular_verified(
+                (parent, name),
+                (&staged.state, &staged.stage),
+                expect_dev,
+                expect_ino,
+                &mut created,
+            ),
+        }
         .and_then(|source| {
             #[cfg(test)]
             tests::race_probe(tests::Race::Staged);
@@ -2703,6 +2906,14 @@ fn trash_entry(
             }
         };
         drop(staged);
+        // A linked entry is the source's own inode, whose links each step
+        // counted (setting its ctime): the source is retired as the version
+        // the entry is now.
+        let copied = if was_linked {
+            fdops::metadata_nofollow_at(guard.files().as_raw_fd(), &target).unwrap_or(copied)
+        } else {
+            copied
+        };
         let result = retire_copied_source(
             operand,
             &dest,
@@ -2712,7 +2923,7 @@ fn trash_entry(
             || retire_source(operand),
         );
         if result == TrashAttempt::Trashed {
-            log_preload(&format!("trashed (cross-dev): {}", path.display()));
+            log_preload_with(|| format!("trashed (cross-dev): {}", path.display()));
         }
         return located(result, &dest, &info_path);
     }
@@ -2897,10 +3108,12 @@ fn rmdir_unreadable(
     // not moved for a store failure, another device or a size cap) before
     // the real syscall runs, or in the trash.
     if let Err(error) = fdops::fchmod_pinned_dir(pin.as_raw_fd(), c".", identity, mode) {
-        log_preload(&format!(
-            "unreadable rmdir: could not restore the mode of {}: {error}",
-            operand.abs.display()
-        ));
+        log_preload_with(|| {
+            format!(
+                "unreadable rmdir: could not restore the mode of {}: {error}",
+                operand.abs.display()
+            )
+        });
     }
     attempt
 }
@@ -2919,7 +3132,7 @@ fn unique_id_atomic(
     base_name: &str,
     date: &libc::tm,
 ) -> Option<(String, PathBuf, fs::File)> {
-    let name_max = trash_id::name_max(info_dir);
+    let name_max = trash_id::name_max(info.as_raw_fd());
     unique_id_atomic_within(info_dir, (info, files), base_name, date, name_max)
 }
 
@@ -3026,13 +3239,19 @@ fn encode_path(path: &Path) -> String {
 }
 
 fn log_preload(msg: &str) {
+    log_preload_with(|| msg.to_owned());
+}
+
+/// `log_preload` for a message that is built only when logging is on:
+/// formatting two paths per trashed file served nobody otherwise.
+fn log_preload_with(message: impl FnOnce() -> String) {
     // Not in a privileged program: the variable is its invoker's.
     if !secure_mode()
         && std::env::var_os("TRASHD_PRELOAD_LOG")
             .map(|v| v == "1")
             .unwrap_or(false)
     {
-        host_stderr(&format!("[trashd-preload] {msg}"));
+        host_stderr(&format!("[trashd-preload] {}", message()));
     }
 }
 
@@ -3201,21 +3420,23 @@ fn resolve_at_path(dirfd: libc::c_int, pathname: *const libc::c_char) -> Option<
     let directories = OsStr::from_bytes(above);
     let absolute = bytes[0] == b'/';
     let parent = if absolute {
-        fs::canonicalize(directories).ok()?
+        canonical_directories(libc::AT_FDCWD, above)
+            .or_else(|| fs::canonicalize(directories).ok())?
     } else if dirfd == libc::AT_FDCWD {
         if directories.is_empty() {
             std::env::current_dir().ok()?
         } else {
             // realpath of a relative path starts from getcwd and checks only
             // the relative components.
-            fs::canonicalize(directories).ok()?
+            canonical_directories(libc::AT_FDCWD, above)
+                .or_else(|| fs::canonicalize(directories).ok())?
         }
+    } else if directories.is_empty() {
+        descriptor_path(dirfd, spelled)?
     } else {
-        let base = descriptor_path(dirfd, spelled)?;
-        if directories.is_empty() {
-            base
-        } else {
-            fs::canonicalize(base.join(directories)).ok()?
+        match canonical_directories(dirfd, above) {
+            Some(parent) => parent,
+            None => fs::canonicalize(descriptor_path(dirfd, spelled)?.join(directories)).ok()?,
         }
     };
     Some(Named {
@@ -3226,6 +3447,46 @@ fn resolve_at_path(dirfd: libc::c_int, pathname: *const libc::c_char) -> Option<
         name: CString::new(final_bytes).ok()?,
         directory_only: end != bytes.len(),
     })
+}
+
+/// The canonical path of the directory `directories` names relative to
+/// `base` (a descriptor or `AT_FDCWD`), for one with several components:
+/// the directory is opened, which resolves every symlink in one lookup,
+/// and its /proc link read. realpath(3) reads a link for each component
+/// instead, fifteen for a file fifteen directories deep, on every delete.
+/// For a short path that is no more than the three calls this takes, so it
+/// keeps realpath, as does anything this cannot answer (no /proc, a
+/// directory unlinked meanwhile, a path nothing names). Like every path
+/// built from a /proc link, the result only counts once `Named::pinned`
+/// finds the caller's entry under it.
+fn canonical_directories(base: libc::c_int, directories: &[u8]) -> Option<PathBuf> {
+    const WORTH_OPENING: usize = 4;
+    if directories
+        .split(|b| *b == b'/')
+        .filter(|part| !part.is_empty())
+        .count()
+        < WORTH_OPENING
+    {
+        return None;
+    }
+    let name = CString::new(directories).ok()?;
+    let fd = unsafe {
+        libc::openat(
+            base,
+            name.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let directory = unsafe { fs::File::from_raw_fd(fd) };
+    let linked = fs::read_link(format!("/proc/self/fd/{}", directory.as_raw_fd())).ok()?;
+    // Sockets and anonymous inodes have no path. A link that names
+    // another file here (an unlinked directory's ends in " (deleted)", a
+    // chroot or a mount over it changes what the string means) fails the
+    // check `Named::pinned` makes of the entry, as for `descriptor_path`.
+    linked.is_absolute().then_some(linked)
 }
 
 /// The path of the directory `dirfd`, for a deletion of `pathname` relative
@@ -3487,7 +3748,7 @@ pub unsafe extern "C" fn unlink(pathname: *const libc::c_char) -> libc::c_int {
                     && !meta.is_dir()
                     && !is_inside_trash(&operand.abs)
                     && let Some((pid, now)) = intercepted()
-                    && !policy_skips(&operand.abs)
+                    && !policy_skips(&operand.abs, Some(operand.parent.fd()))
                     && let Some(result) =
                         finish_attempt(try_trash(&operand, &meta, pid, now), saved_errno)
                 {
@@ -3499,7 +3760,14 @@ pub unsafe extern "C" fn unlink(pathname: *const libc::c_char) -> libc::c_int {
 
         match res {
             Ok(Some(ret)) => ret,
-            _ => (real_unlink())(pathname),
+            _ => {
+                // Our own lookups (realpath, the .trashd.toml probes, a declined
+                // supervisor call) leave their errno behind; a real call that
+                // succeeds does not clear it.
+                let real = real_unlink();
+                *libc::__errno_location() = saved_errno;
+                real(pathname)
+            }
         }
     }
 }
@@ -3545,7 +3813,7 @@ pub unsafe extern "C" fn unlinkat(
                 if let Some((operand, meta)) = named.pinned()
                     && !is_inside_trash(&operand.abs)
                     && let Some((pid, now)) = intercepted()
-                    && !policy_skips(&operand.abs)
+                    && !policy_skips(&operand.abs, Some(operand.parent.fd()))
                 {
                     let is_real_dir = meta.is_dir() && !meta.file_type().is_symlink();
                     if is_removedir {
@@ -3574,7 +3842,11 @@ pub unsafe extern "C" fn unlinkat(
 
         match res {
             Ok(Some(ret)) => ret,
-            _ => (real_unlinkat())(dirfd, pathname, flags),
+            _ => {
+                let real = real_unlinkat();
+                *libc::__errno_location() = saved_errno;
+                real(dirfd, pathname, flags)
+            }
         }
     }
 }
@@ -3615,7 +3887,7 @@ pub unsafe extern "C" fn rmdir(pathname: *const libc::c_char) -> libc::c_int {
                     && !meta.file_type().is_symlink()
                     && !is_inside_trash(&operand.abs)
                     && let Some((pid, now)) = intercepted()
-                    && !policy_skips(&operand.abs)
+                    && !policy_skips(&operand.abs, Some(operand.parent.fd()))
                     && let Some(result) = rmdir_attempt(&operand, &meta, pid, now)
                     && let Some(result) = finish_attempt(result, saved_errno)
                 {
@@ -3627,7 +3899,11 @@ pub unsafe extern "C" fn rmdir(pathname: *const libc::c_char) -> libc::c_int {
 
         match res {
             Ok(Some(ret)) => ret,
-            _ => (real_rmdir())(pathname),
+            _ => {
+                let real = real_rmdir();
+                *libc::__errno_location() = saved_errno;
+                real(pathname)
+            }
         }
     }
 }
@@ -3668,7 +3944,7 @@ pub unsafe extern "C" fn remove(pathname: *const libc::c_char) -> libc::c_int {
                 if let Some((operand, meta)) = named.pinned()
                     && !is_inside_trash(&operand.abs)
                     && let Some((pid, now)) = intercepted()
-                    && !policy_skips(&operand.abs)
+                    && !policy_skips(&operand.abs, Some(operand.parent.fd()))
                 {
                     let is_real_dir = meta.is_dir() && !meta.file_type().is_symlink();
                     // remove() == unlink() for non-directories and rmdir() for
@@ -3691,7 +3967,11 @@ pub unsafe extern "C" fn remove(pathname: *const libc::c_char) -> libc::c_int {
 
         match res {
             Ok(Some(ret)) => ret,
-            _ => (real_remove())(pathname),
+            _ => {
+                let real = real_remove();
+                *libc::__errno_location() = saved_errno;
+                real(pathname)
+            }
         }
     }
 }
@@ -3884,6 +4164,8 @@ mod tests {
         Grant,
         /// The publication of a cross-device copy that is staged complete.
         Staged,
+        /// A published copy's files/ entry and sidecar were just synced.
+        Durable,
     }
 
     /// A step that follows the data of a cross-device copy.
@@ -3993,6 +4275,67 @@ mod tests {
 
     thread_local! {
         static STORE_LOCK_WAIT: Cell<Option<std::time::Duration>> = const { Cell::new(None) };
+    }
+
+    thread_local! {
+        static CONFIG_CONSULTED: Cell<u32> = const { Cell::new(0) };
+        static MOUNT_TABLE_READS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+        static MOUNT_TABLE_KEPT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn mount_table_kept() -> bool {
+        MOUNT_TABLE_KEPT.get()
+    }
+
+    /// Count a mount lookup of this thread: answered from the kept table,
+    /// or from one read for it.
+    pub(super) fn note_mount_table(kept: bool) {
+        let (reused, read) = MOUNT_TABLE_READS.get();
+        MOUNT_TABLE_READS.set(if kept {
+            (reused + 1, read)
+        } else {
+            (reused, read + 1)
+        });
+    }
+
+    #[test]
+    fn the_mount_table_is_kept_briefly() {
+        // Not kept unless asked: every lookup reads.
+        let root = find_mount_point(Path::new("/")).unwrap().0;
+        assert_eq!(root, Path::new("/"));
+        assert_eq!(MOUNT_TABLE_READS.get(), (0, 0));
+        MOUNT_TABLE_KEPT.set(true);
+        for _ in 0..6 {
+            assert_eq!(find_mount_point(Path::new("/")).unwrap().0, root);
+        }
+        MOUNT_TABLE_KEPT.set(false);
+        // Another test's thread may hold the table for a moment, and a
+        // second may pass: most lookups still found it kept.
+        let (reused, read) = MOUNT_TABLE_READS.get();
+        assert!(reused >= 3, "reused {reused}, read {read}");
+    }
+
+    pub(super) fn note_config_consulted() {
+        CONFIG_CONSULTED.set(CONFIG_CONSULTED.get() + 1);
+    }
+
+    #[test]
+    fn built_in_exclusions_answer_without_the_configuration() {
+        // Every default is still part of the loaded configuration...
+        let defaults = PreloadConfig::default().never_trash;
+        assert_eq!(defaults, DEFAULT_NEVER_TRASH);
+        // ...and a path one of them covers never asks for it.
+        for path in [
+            "/tmp/x",
+            "/var/tmp/a/b",
+            "/home/u/build/main.o",
+            "/home/u/p/.git/index.lock",
+        ] {
+            assert!(globally_excluded(Path::new(path)), "{path}");
+        }
+        assert_eq!(CONFIG_CONSULTED.get(), 0);
+        assert!(!globally_excluded(Path::new("/home/u/notes.txt")));
+        assert_eq!(CONFIG_CONSULTED.get(), 1);
     }
 
     /// How long this thread's hooks wait for a store's lock, if a test set it.
@@ -4148,13 +4491,23 @@ mod tests {
         let dir = fs::File::open(&sub).unwrap();
         let (operand, meta) = spelled(spelling, &dir, &sub);
         let (swapped, link) = (sub.clone(), sentinel.clone());
+        // The entry is made durable before its source is retired: after
+        // that the trash holds the only copy.
+        let synced = std::rc::Rc::new(Cell::new(false));
+        let synced_first = std::rc::Rc::new(Cell::new(false));
+        let (seen, first) = (synced.clone(), synced_first.clone());
         set_race_probe(Some(Box::new(move |race| {
+            if race == Race::Durable {
+                seen.set(true);
+            }
             if race == Race::Retire {
+                first.set(seen.get());
                 swap_for_symlink(&swapped, &link);
             }
         })));
         let (attempt, located) = trash_entry(&operand, &meta, 1, 0);
         set_race_probe(None);
+        let durable = synced_first.get();
         std::env::set_current_dir("/").unwrap();
         let kept = fs::read(sentinel.join("victim")).is_ok_and(|content| content == b"sentinel");
         let copied = located.is_some_and(|(dest, _)| {
@@ -4163,9 +4516,9 @@ mod tests {
         });
         let gone = !mount.join(format!("sub-{case}.real/victim")).exists();
         eprintln!(
-            "{spelling:?}: prepared {prepared} attempt {attempt:?} kept {kept} copied {copied} gone {gone}"
+            "{spelling:?}: prepared {prepared} attempt {attempt:?} kept {kept} copied {copied} gone {gone} durable {durable}"
         );
-        prepared && kept && attempt == TrashAttempt::Trashed && copied && gone
+        prepared && kept && attempt == TrashAttempt::Trashed && copied && gone && durable
     }
 
     // security-5, recent-changes-7: the #410 scan grant chmodded the
@@ -4397,6 +4750,268 @@ mod tests {
 
                 unmount(&target);
                 sync_kept && unread_kept
+            },
+        );
+        assert_ne!(verdict, Some(false));
+    }
+
+    thread_local! {
+        static UNCLAIMED_DIRECTORIES: Cell<u32> = const { Cell::new(0) };
+    }
+
+    thread_local! {
+        static MOVE_FAULT: Cell<Option<libc::c_int>> = const { Cell::new(None) };
+    }
+
+    /// The errno this thread's moves into the trash fail with, if a test
+    /// set one: EINVAL is a filesystem without RENAME_NOREPLACE.
+    pub(super) fn move_fault() -> Option<libc::c_int> {
+        MOVE_FAULT.get()
+    }
+
+    // Without RENAME_NOREPLACE a regular file on the store's filesystem is
+    // linked into the trash, not copied: the entry is the file's own inode.
+    #[test]
+    fn a_file_is_linked_into_a_trash_without_rename_noreplace() {
+        // The hook reads HOME: the case runs in a process of its own.
+        const TEST: &str = "tests::a_file_is_linked_into_a_trash_without_rename_noreplace";
+        const CHILD: &str = "TRASHD_TEST_LINKED_TRASH";
+        if !mounts::is_rerun_child(TEST, CHILD) {
+            assert_ne!(mounts::rerun_test(TEST, CHILD), Some(false));
+            return;
+        }
+        let base = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(base.path()).unwrap();
+        // Safety: the re-run child runs this one test on its own.
+        unsafe { std::env::set_var("HOME", &root) };
+        unsafe { std::env::set_var("XDG_DATA_HOME", root.join("data")) };
+        let file = root.join("file");
+        fs::write(&file, b"mine").unwrap();
+        let inode = fs::metadata(&file).unwrap().ino();
+        let (operand, meta) = operand_of(&file);
+        MOVE_FAULT.set(Some(libc::EINVAL));
+        let (attempt, located) = trash_entry(&operand, &meta, 1, 0);
+        MOVE_FAULT.set(None);
+        let landed = located.and_then(|(dest, _)| fs::symlink_metadata(dest).ok());
+        let linked = landed
+            .as_ref()
+            .is_some_and(|landed| landed.ino() == inode && landed.nlink() == 1);
+        let stages = fs::read_dir(root.join("data/Trash/.trashd"))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.file_name() != "store.lock")
+                    .filter(|entry| entry.file_name() != "copy.lock")
+                    .count()
+            })
+            .unwrap_or(0);
+        eprintln!("attempt {attempt:?} linked {linked} stages {stages}");
+        mounts::report_test_verdict(Some(
+            attempt == TrashAttempt::Trashed && linked && !file.exists() && stages == 0,
+        ));
+    }
+
+    thread_local! {
+        static POLICY_REUSED: Cell<u32> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note_policy_reused() {
+        POLICY_REUSED.set(POLICY_REUSED.get() + 1);
+    }
+
+    // From the pinned parent, a policy is found in it and in each
+    // directory above it, as it is by path.
+    #[test]
+    fn local_policies_are_found_from_the_pinned_parent() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(fixture.path()).unwrap();
+        let deep = root.join("a/b/c");
+        fs::create_dir_all(&deep).unwrap();
+        let file = deep.join("victim.txt");
+        let parent = fs::File::open(&deep).unwrap();
+        let from = |parent: Option<libc::c_int>| {
+            load_local_config(&file, parent).map(|local| local.never_trash)
+        };
+        assert_eq!(from(Some(parent.as_raw_fd())), from(None));
+        fs::write(
+            root.join("a/.trashd.toml"),
+            "never_trash = [\"*.two-up\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            from(Some(parent.as_raw_fd())),
+            Some(vec!["*.two-up".to_owned()])
+        );
+        assert_eq!(from(None), Some(vec!["*.two-up".to_owned()]));
+        fs::write(deep.join(".trashd.toml"), "never_trash = [\"*.here\"]\n").unwrap();
+        assert_eq!(
+            from(Some(parent.as_raw_fd())),
+            Some(vec!["*.here".to_owned()])
+        );
+        // No pinned directory (a name relative to the working directory):
+        // by path, as before.
+        assert_eq!(from(Some(libc::AT_FDCWD)), Some(vec!["*.here".to_owned()]));
+        assert!(policy_skips(&deep.join("x.here"), Some(parent.as_raw_fd())));
+        assert!(!policy_skips(
+            &deep.join("x.other"),
+            Some(parent.as_raw_fd())
+        ));
+    }
+
+    // An unchanged policy file is parsed once; any change to it, even one
+    // that keeps its size and modification time, is read at once.
+    #[test]
+    fn an_unchanged_local_policy_is_not_parsed_again() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(fixture.path()).unwrap();
+        let policy = dir.join(".trashd.toml");
+        let file = dir.join("victim.txt");
+        fs::write(&policy, "never_trash = [\"*.txt\"]\n").unwrap();
+        let first = load_local_config(&file, None).unwrap();
+        assert_eq!(first.never_trash, ["*.txt"]);
+        let before = POLICY_REUSED.get();
+        for _ in 0..3 {
+            assert_eq!(
+                load_local_config(&file, None).unwrap().never_trash,
+                ["*.txt"]
+            );
+        }
+        assert_eq!(POLICY_REUSED.get(), before + 3);
+        // Same length, and the old modification time put back.
+        let stamp = fs::metadata(&policy).unwrap().modified().unwrap();
+        fs::write(&policy, "never_trash = [\"*.log\"]\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&policy)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert_eq!(
+            load_local_config(&file, None).unwrap().never_trash,
+            ["*.log"]
+        );
+        assert_eq!(POLICY_REUSED.get(), before + 3);
+        // Removed, it no longer applies.
+        fs::remove_file(&policy).unwrap();
+        assert!(load_local_config(&file, None).is_none_or(|local| local.never_trash != ["*.log"]));
+    }
+
+    pub(super) fn note_unclaimed_directory() {
+        UNCLAIMED_DIRECTORIES.set(UNCLAIMED_DIRECTORIES.get() + 1);
+    }
+
+    // A parent several directories deep is resolved by opening it: the
+    // same canonical path realpath gives, symlinks and all, and realpath
+    // itself for a short one.
+    #[test]
+    fn a_deep_parent_is_resolved_through_its_descriptor() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(fixture.path()).unwrap();
+        let deep = root.join("a/b/c/d/e");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("file"), b"x").unwrap();
+        std::os::unix::fs::symlink(root.join("a/b"), root.join("link")).unwrap();
+        let spelled = root.join("link/c/d/e");
+        let bytes = spelled.as_os_str().as_bytes();
+        assert_eq!(
+            canonical_directories(libc::AT_FDCWD, bytes),
+            Some(deep.clone())
+        );
+        // Relative to a descriptor too.
+        let base = fs::File::open(&root).unwrap();
+        assert_eq!(
+            canonical_directories(base.as_raw_fd(), b"link/../b/c/d/e"),
+            Some(deep.clone())
+        );
+        // Short paths are left to realpath, and a missing one has no answer.
+        assert_eq!(canonical_directories(libc::AT_FDCWD, b"/usr/lib"), None);
+        assert_eq!(
+            canonical_directories(base.as_raw_fd(), b"a/b/c/missing/e"),
+            None
+        );
+        // The hook's own resolution agrees with realpath either way.
+        let name = CString::new(spelled.join("file").as_os_str().as_bytes()).unwrap();
+        let named = resolve_at_path(libc::AT_FDCWD, name.as_ptr()).unwrap();
+        assert_eq!(named.abs, deep.join("file"));
+    }
+
+    // A mount whose topdir stores cannot be used is asked once, not for
+    // every file deleted on it.
+    #[test]
+    fn an_unusable_topdir_is_remembered_briefly() {
+        let base = tempfile::tempdir().unwrap();
+        let verdict =
+            mounts::in_private_mounts("tests::an_unusable_topdir_is_remembered_briefly", || {
+                let root = fs::canonicalize(base.path()).unwrap();
+                let Some((mount, target)) = other_filesystem(&root) else {
+                    return false;
+                };
+                // Safety: the re-run child runs this one test on its own.
+                unsafe { std::env::set_var("HOME", &root) };
+                unsafe { std::env::set_var("XDG_DATA_HOME", root.join("data")) };
+                MOUNT_TABLE_KEPT.set(true);
+                let mut trashed = true;
+                for name in ["one", "two", "three"] {
+                    let file = mount.join(name);
+                    fs::write(&file, name).unwrap();
+                    let (operand, meta) = operand_of(&file);
+                    let (attempt, located) = trash_entry(&operand, &meta, 1, 0);
+                    trashed &= attempt == TrashAttempt::Trashed
+                        && located.is_some_and(|(dest, _)| dest.starts_with(root.join("data")));
+                }
+                MOUNT_TABLE_KEPT.set(false);
+                unmount(&target);
+                // The first delete reads the table and tries the mount's
+                // candidates; the next two reuse both answers.
+                let (reused, read) = MOUNT_TABLE_READS.get();
+                eprintln!("trashed {trashed} reused {reused} read {read}");
+                trashed && read == 1 && reused == 4
+            });
+        assert_ne!(verdict, Some(false));
+    }
+
+    // A directory or FIFO on another mount is never copied: it is handed
+    // back before an id is claimed for it, and a directory on the store's
+    // filesystem is moved as ever.
+    #[test]
+    fn a_directory_on_another_filesystem_claims_no_id() {
+        let base = tempfile::tempdir().unwrap();
+        let verdict = mounts::in_private_mounts(
+            "tests::a_directory_on_another_filesystem_claims_no_id",
+            || {
+                let root = fs::canonicalize(base.path()).unwrap();
+                let Some((mount, target)) = other_filesystem(&root) else {
+                    return false;
+                };
+                // Safety: the re-run child runs this one test on its own.
+                unsafe { std::env::set_var("HOME", &root) };
+                unsafe { std::env::set_var("XDG_DATA_HOME", root.join("data")) };
+                let (far, near) = (mount.join("far"), root.join("near"));
+                fs::create_dir(&far).unwrap();
+                fs::create_dir(&near).unwrap();
+                // A FIFO there is not copied either.
+                let pipe = mount.join("pipe");
+                let pipe_name = CString::new(pipe.as_os_str().as_bytes()).unwrap();
+                assert_eq!(unsafe { libc::mkfifo(pipe_name.as_ptr(), 0o600) }, 0);
+                let (operand, meta) = operand_of(&pipe);
+                let (attempt, _) = trash_entry(&operand, &meta, 1, 0);
+                let pipe_back = attempt == TrashAttempt::NotTrashed && pipe.exists();
+                let (operand, meta) = operand_of(&far);
+                let (attempt, _) = trash_entry(&operand, &meta, 1, 0);
+                let handed_back = pipe_back
+                    && attempt == TrashAttempt::NotTrashed
+                    && far.is_dir()
+                    && UNCLAIMED_DIRECTORIES.get() == 2
+                    && fs::read_dir(root.join("data/Trash/info"))
+                        .is_ok_and(|mut claims| claims.next().is_none());
+                let (operand, meta) = operand_of(&near);
+                let (attempt, _) = trash_entry(&operand, &meta, 1, 0);
+                let moved = attempt == TrashAttempt::Trashed
+                    && !near.exists()
+                    && UNCLAIMED_DIRECTORIES.get() == 2;
+                unmount(&target);
+                eprintln!("handed back {handed_back} moved {moved}");
+                handed_back && moved
             },
         );
         assert_ne!(verdict, Some(false));

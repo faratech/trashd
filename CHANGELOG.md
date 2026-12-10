@@ -1,5 +1,136 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `trashd-exec` installs its filter with
+  `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` where the kernel has it (Linux
+  5.19+). A caught signal (SIGCHLD, SIGWINCH, a stop) that arrived after
+  the supervisor moved an entry and before it answered cancelled the
+  notification; the restarted `unlink` then reported `ENOENT`, or
+  `EINTR`, for a file that had been trashed.
+- The preload makes a cross-device copy's `files/` entry, its sidecar and
+  `info/` durable before it removes the source, as the store does. Only
+  the copied data was synced: a crash after the source's removal could
+  lose the only copy or bring it back as an orphan without its path.
+- Under `trashd-exec`, the trash and its `files/`, `info/` and `.trashd/`
+  are recognised by identity, not only by path. Reached through a bind
+  mount of a parent directory, `rmdir` of `info/` or `unlink` of a
+  sidecar moved the trash's own structure into `files/`.
+- Of two mounts stacked on one mount point the visible one is used. The
+  covered one answered, so a FUSE or network filesystem mounted over a
+  local one was probed and included in automatic retention.
+- A very large `auto_purge_interval_secs` (such as the largest TOML
+  integer, for "never") no longer panics on the first throttled delete.
+- Disk-pressure retention no longer misreads a filesystem that reports
+  more available than total blocks as over 100% full, and works for a
+  home path that is not UTF-8.
+- The preload leaves `errno` as the caller had it when it passes a
+  delete through to libc; its own lookups left `EINVAL` or `ENOENT`
+  behind a successful call.
+- `trash compress` exits with status 1 when some entries could not be
+  compressed, as `trash empty` does.
+- `trash empty --dry-run --older N` previews the entries the real run
+  deletes; it also listed entries whose sidecar cannot be parsed.
+- Hashing retries a read interrupted by a signal instead of recording no
+  hash, and `directorysizes` names decode `%XX` from two hex digits only.
+- `trash du` lists entries of equal size newest first; which of them it
+  showed was arbitrary, so a trash of same-sized entries listed any five.
+- A supervisor that dies while it handles a delete (SIGKILL, the OOM
+  killer) no longer leaves that delete waiting until its process is
+  killed. Each supervisor worker records the notification it handles in
+  memory its watchdog shares, and the watchdog answers what was left:
+  success for an entry already in the trash, otherwise the answer a
+  supervisor gives for a delete it cannot handle.
+- The `trashd-exec` keeper ignores the terminal's stop signals (`SIGTSTP`,
+  `SIGTTIN`, `SIGTTOU`); the command gets its inherited dispositions back.
+  A stopped keeper made every delete of a running command wait for the
+  broker's timeout and then fall through.
+- The fanotify daemon marks a network filesystem when it appears and no
+  longer marks it again on every change of the mount table: one dead
+  hard-mounted server stopped the audit of every filesystem.
+
+### Changed
+
+- `max_dir_size_mb` is checked against the one survey a trashed directory
+  costs anyway, in the shim, the CLI and the supervisor. A tree is still
+  refused for more than 10,000 entries or more bytes than the cap; it is
+  now surveyed in full first, where a second, bounded walk used to stop.
+- On a filesystem without `RENAME_NOREPLACE` (NFS, 9p, FUSE without
+  rename2) a regular file is hard-linked into the trash instead of copied,
+  in the store and the preload. A file its user may unlink but not read
+  can be trashed there now; directories are still copied.
+- The seccomp supervisor handles deletes with four workers. One that takes
+  long (a large file copied to a trash on another filesystem, a wait for a
+  busy trash, a server that does not answer) no longer holds up every
+  other delete of the session.
+
+### Performance
+
+- An entry records at most 256 bytes of the deleting command, and no
+  longer reads and copies the whole command line to find them. `rm` with
+  thousands of operands did that once per operand: for 3,000 files it was
+  most of the run time.
+- The preload resolves a parent directory four or more components deep by
+  opening it and reading its `/proc` link (three calls) instead of one
+  `readlink` per component.
+- The preload and the supervisor look for a `.trashd.toml` in each
+  ancestor relative to the directory they already hold open for the
+  delete (`../../.trashd.toml`), instead of by an absolute path whose
+  every component is looked up again for each ancestor. They still look
+  on every delete.
+- A `.trashd.toml` that has not changed since it was last parsed is not
+  read and parsed again by the store or the preload. The open file's
+  inode, size and times decide, so an edit is still seen by the next
+  delete (#283, #285).
+- `rm` reuses the per-directory `.trashd.toml` lookup for 250 ms per
+  directory. It opened `.trashd.toml` in every ancestor up to `/` twice
+  for each operand: removing many files from one directory now walks
+  once. The preload and the supervisor still look on every delete, so a
+  running process sees a policy change at once (#283, #285).
+- A newly trashed directory's `directorysizes` row is appended instead of
+  rewriting the cache, which an `rm -rf` under `trashd-exec` did once per
+  emptied directory while holding the store's lock.
+- The preload passes a path the built-in exclusions cover (`/tmp/*`,
+  `*.o`, `*.tmp`, …) through without loading the configuration, so a
+  process that only removes such files never reads or parses it, and it
+  builds log messages only when `TRASHD_PRELOAD_LOG=1`.
+- Automatic retention sizes entries from the metadata its listing already
+  read instead of a second `lstat` per entry.
+- A mount-point lookup shares the cached mount table instead of copying
+  it; `NAME_MAX` is asked of the store's open `info/` descriptor instead
+  of by path; taking the store's lock stats the root once, not twice; the
+  check of what a move brought into the trash is one `fstatat`.
+- `rm` resolves the directory of consecutive operands, and selects the
+  trash root of its files, once (within the same 250 ms), not twice per
+  operand.
+- `trash empty` and age-based retention purge a root's entries in batches
+  of up to 128 under one hold of its lock, instead of taking the lock and
+  its five descriptors for every entry. An entry whose data is locked is
+  purged by itself.
+- Looking an entry up by its exact id (`trash restore ID`, `trash purge
+  ID`) opens that entry's sidecar instead of listing `info/` and `files/`
+  of every root, and
+  `trash compress` stats only the entries old enough to compress.
+- A directory tree copied to a trash on another filesystem is synced file
+  by file for its first 64 files and with one sync of that filesystem
+  past them, instead of an fsync per file.
+- The operation log's descriptor is kept between records instead of being
+  opened and closed for each trashed entry.
+- The preload keeps the mount table for one second per mount namespace
+  for files off the home trash's device, as the store does, remembers
+  for a second that a mount's own trash cannot be used, and hands a
+  directory, FIFO, socket or device on another mount back before claiming
+  an id for it.
+- Under `trashd-exec`, a delete relative to a directory descriptor (what
+  `rm -r` sends) pins that directory through the task's `/proc` entry
+  instead of a round trip to the keeper, the path as the target spelled
+  it is no longer resolved for nothing, and the target's executable is
+  read once per delete.
+- The fanotify daemon opens one mount, not every mount, of a filesystem
+  that is mounted several times, once their devices are known to agree.
+
 ## 0.1.16 (2026-11-21)
 
 ### Changed
@@ -145,8 +276,9 @@ restart existing wrapped sessions.
   truncation), so oversized trees cannot sneak past the cap during
   `rm -rf`. (#412)
 - The seccomp supervisor reloads its configuration (and store) when the
-  config file changes mid-session, matching the preload's mtime-based
-  reload, so long-lived wrapped sessions see config edits. (#437)
+  config file changes mid-session, so long-lived wrapped sessions see
+  config edits. (The preload detects such a change but keeps the config
+  it loaded until its process restarts.) (#437)
 - Isolated stores (`TrashStore::open_isolated`) refuse to purge or empty
   entries resolved in another store's trash root, the same boundary
   restore already enforced; retention over roots given explicitly still

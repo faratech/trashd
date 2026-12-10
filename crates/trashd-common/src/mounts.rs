@@ -81,6 +81,13 @@ pub fn device_id_or_parent(path: &Path) -> Option<u64> {
 /// survives verbatim — a UTF-8 read of the whole file would fail on a single
 /// such mount point and silently empty the entire mount list.
 pub fn list_mounts() -> Vec<MountPoint> {
+    shared_mounts().to_vec()
+}
+
+/// The mount table `list_mounts` copies, shared. A lookup of one path's
+/// mount point copied all of it (two strings and a path per mount) to
+/// keep one entry: per trashed file, for every file off the home device.
+fn shared_mounts() -> std::rc::Rc<Vec<MountPoint>> {
     // Every trash/ls/status operation re-read and re-parsed the whole
     // mount table (~150-600 allocations at 50-200 mounts). Cache it per
     // thread for a second, keyed by mount-namespace identity: a namespace
@@ -88,8 +95,10 @@ pub fn list_mounts() -> Vec<MountPoint> {
     // land within the TTL. Callers only derive trash-dir candidates from
     // the table; a just-mounted filesystem briefly resolving to its
     // parent mount still trashes correctly (cross-device copy fallback).
+    /// When the table was read, in which mount namespace, and the table.
+    type Cached = (std::time::Instant, u64, std::rc::Rc<Vec<MountPoint>>);
     thread_local! {
-        static CACHE: std::cell::RefCell<Option<(std::time::Instant, u64, Vec<MountPoint>)>> =
+        static CACHE: std::cell::RefCell<Option<Cached>> =
             const { std::cell::RefCell::new(None) };
     }
     fn mount_ns_id() -> u64 {
@@ -113,7 +122,7 @@ pub fn list_mounts() -> Vec<MountPoint> {
     if let Some(mounts) = hit {
         return mounts;
     }
-    let mounts = list_mounts_uncached();
+    let mounts = std::rc::Rc::new(list_mounts_uncached());
     CACHE.with(|cache| {
         *cache.borrow_mut() = Some((std::time::Instant::now(), ns, mounts.clone()));
     });
@@ -236,14 +245,20 @@ fn parse_mount_table(content: &[u8], virtual_too: bool) -> Vec<MountPoint> {
         });
     }
 
-    // Sort by path length descending so longer (more specific) mounts come first
+    // Sort by path length descending so longer (more specific) mounts come
+    // first. The table lists mounts oldest first, and a mount stacked on
+    // another's mount point covers it: reversed before the stable sort, the
+    // visible (newest) mount of a path precedes the ones it hides. The
+    // covered one used to win, so its filesystem type answered for a FUSE
+    // or network mount on top of it.
+    mounts.reverse();
     mounts.sort_by_key(|b| std::cmp::Reverse(b.path.as_os_str().len()));
     mounts
 }
 
 /// Find the mount point that contains a given path.
 pub fn find_mount_point(path: &Path) -> Option<MountPoint> {
-    let mounts = list_mounts();
+    let mounts = shared_mounts();
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -251,7 +266,7 @@ pub fn find_mount_point(path: &Path) -> Option<MountPoint> {
     };
 
     // Already sorted longest-first, so first match is most specific
-    for mount in &mounts {
+    for mount in mounts.iter() {
         if abs.starts_with(&mount.path) {
             return Some(mount.clone());
         }
@@ -716,7 +731,7 @@ pub(crate) fn is_trash_internal(path: &Path, home: &Path, trusted_home: bool) ->
     if home_candidate && authenticated(home) {
         return true;
     }
-    for mount in list_mounts() {
+    for mount in shared_mounts().iter() {
         if !path.starts_with(&mount.path) {
             continue;
         }
@@ -2051,6 +2066,21 @@ mod tests {
         assert_eq!(mounts[1].path, PathBuf::from("/mnt/with space"));
         assert_eq!(mounts[1].device, "/dev/sdb1");
         assert_eq!(mounts[1].fstype, "ext4");
+    }
+
+    #[test]
+    fn a_stacked_mount_precedes_the_mount_it_covers() {
+        // The table lists the older mount first; the later one is what a
+        // lookup of /mnt/data reaches.
+        let content = b"/dev/sdb1 /mnt/data ext4 rw 0 0\n\
+                        server:/export /mnt/data nfs4 rw 0 0\n\
+                        /dev/sdc1 /mnt/other ext4 rw 0 0\n";
+        let mounts = parse_mounts(content);
+        let visible = mounts
+            .iter()
+            .find(|mount| mount.path == Path::new("/mnt/data"))
+            .unwrap();
+        assert_eq!(visible.fstype, "nfs4");
     }
 
     #[test]

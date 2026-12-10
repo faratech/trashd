@@ -9,17 +9,26 @@ pub fn run(store: &TrashStore, older: &str, dry_run: bool) {
         None => fatal(format!("invalid duration '{older}'")),
     };
 
-    let entries = match store.list(None) {
+    // Age is known from the sidecar alone: the listing stats the data of
+    // the entries old enough to compress, not of every entry in the trash.
+    let now = chrono::Local::now();
+    let entries = match store.list_mutation_filtered(|info| {
+        now.signed_duration_since(info.deletion_date).num_days() >= days as i64
+    }) {
         Ok(e) => e,
         Err(e) => fatal_untrusted(e),
     };
 
-    let now = chrono::Local::now();
     let mut compressed = 0usize;
     let mut failed = 0usize;
     let mut saved = 0u64;
     if !dry_run {
-        sweep_interrupted_attempts(&entries);
+        // Every root, not only those of the entries listed: an attempt can
+        // be left in one whose entries are all young by now.
+        let roots = store.all_trash_dirs();
+        let roots: Vec<&std::path::Path> = roots.iter().map(|(root, _)| root.as_path()).collect();
+        let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        sweep_roots_changed_before(roots, stale);
     }
 
     for entry in &entries {
@@ -111,10 +120,13 @@ pub fn run(store: &TrashStore, older: &str, dry_run: bool) {
         );
     }
     if failed > 0 {
+        // Some were compressed, some were not: still a failure to whoever
+        // reads the exit status, as for `trash empty` (#409).
         eprintln!(
             "{} {failed} item(s) could not be compressed",
-            "warn:".yellow()
+            "error:".red().bold()
         );
+        std::process::exit(1);
     }
 }
 
@@ -123,6 +135,7 @@ const COMPRESS_PREFIX: &str = ".trashd-compress-";
 /// Remove attempts a killed run left behind: in the state directory, and in
 /// files/ from versions that staged there (only names without a sidecar).
 /// An hour's grace keeps a concurrent run's attempt in place.
+#[cfg(test)]
 fn sweep_interrupted_attempts(entries: &[trashd_common::store::TrashEntry]) {
     let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
     sweep_attempts_changed_before(entries, stale);
@@ -131,12 +144,18 @@ fn sweep_interrupted_attempts(entries: &[trashd_common::store::TrashEntry]) {
 /// Staleness is judged by the status-change time: a live attempt is given
 /// the original's old mtime just before it is published, and a concurrent
 /// sweep judging by mtime removed it (#348). ctime cannot be set back.
+#[cfg(test)]
 fn sweep_attempts_changed_before(
     entries: &[trashd_common::store::TrashEntry],
     stale: std::time::SystemTime,
 ) {
+    let roots = entries.iter().map(|e| e.trash_root.as_path()).collect();
+    sweep_roots_changed_before(roots, stale);
+}
+
+/// `sweep_attempts_changed_before` in the trash roots `roots`.
+fn sweep_roots_changed_before(mut roots: Vec<&std::path::Path>, stale: std::time::SystemTime) {
     use std::os::unix::fs::MetadataExt;
-    let mut roots: Vec<&std::path::Path> = entries.iter().map(|e| e.trash_root.as_path()).collect();
     roots.sort();
     roots.dedup();
     let uid = unsafe { libc::geteuid() };

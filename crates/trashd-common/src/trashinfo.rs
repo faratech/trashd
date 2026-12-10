@@ -385,8 +385,7 @@ impl TrashInfo {
         if let Some(ref cmd) = self.command {
             // Strip control characters: a command containing a newline would
             // be parsed back as separate key=value lines (metadata injection).
-            let sanitized: String = cmd.chars().filter(|c| !c.is_control()).collect();
-            s.push_str(&format!("X-Trashd-Command={}\n", cap_command(&sanitized)));
+            s.push_str(&format!("X-Trashd-Command={}\n", recorded_command(cmd)));
         }
         if let Some(pid) = self.pid {
             s.push_str(&format!("X-Trashd-PID={pid}\n"));
@@ -548,6 +547,23 @@ impl TrashInfo {
 /// Max bytes kept for the recorded deleting command. Audit display only;
 /// anything longer is truncated with an ellipsis marker.
 pub const MAX_COMMAND_BYTES: usize = 256;
+
+/// `cmd` as a sidecar records it: without control characters, and capped
+/// as `cap_command` caps it. It reads no more of `cmd` than it keeps.
+/// Sanitizing first and capping afterwards read (and copied) the whole
+/// command for every entry: an `rm` of three thousand files spent half its
+/// time on its own argument list, three thousand times over.
+pub(crate) fn recorded_command(cmd: &str) -> String {
+    let mut kept = String::with_capacity(cmd.len().min(MAX_COMMAND_BYTES + '…'.len_utf8()));
+    for c in cmd.chars().filter(|c| !c.is_control()) {
+        if kept.len() + c.len_utf8() > MAX_COMMAND_BYTES {
+            kept.push('…');
+            break;
+        }
+        kept.push(c);
+    }
+    kept
+}
 
 pub(crate) fn cap_command(cmd: &str) -> std::borrow::Cow<'_, str> {
     if cmd.len() <= MAX_COMMAND_BYTES {
@@ -1142,5 +1158,39 @@ X-Trashd-SHA256=deadbeef
         let date_line = s.lines().find(|l| l.starts_with("DeletionDate=")).unwrap();
         let date_val = date_line.strip_prefix("DeletionDate=").unwrap();
         assert_eq!(date_val.len(), 19); // "2026-03-20T14:30:00"
+    }
+
+    // What a sidecar records of a command is what sanitizing all of it and
+    // then capping it gave, without reading past what is kept.
+    #[test]
+    fn recorded_command_matches_sanitize_then_cap() {
+        let whole = |cmd: &str| {
+            let sanitized: String = cmd.chars().filter(|c| !c.is_control()).collect();
+            cap_command(&sanitized).into_owned()
+        };
+        let long = format!("rm {}", "é\u{1}x ".repeat(5_000));
+        for cmd in [
+            "",
+            "rm a",
+            "rm a\nPath=/etc/passwd",
+            &"x".repeat(MAX_COMMAND_BYTES),
+            &"x".repeat(MAX_COMMAND_BYTES + 1),
+            &format!("{}é", "x".repeat(MAX_COMMAND_BYTES - 1)),
+            &format!("{}\n", "x".repeat(MAX_COMMAND_BYTES)),
+            &long,
+        ] {
+            let recorded = recorded_command(cmd);
+            assert_eq!(recorded, whole(cmd), "{} bytes", cmd.len());
+            // Recording what was recorded changes nothing.
+            assert_eq!(recorded_command(&recorded), recorded);
+        }
+        let mut info = TrashInfo::new(PathBuf::from("/x"));
+        info.command = Some(long);
+        let text = info.to_trashinfo_string();
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("X-Trashd-Command="))
+            .unwrap();
+        assert!(line.len() <= "X-Trashd-Command=".len() + MAX_COMMAND_BYTES + '…'.len_utf8());
     }
 }

@@ -159,16 +159,33 @@ impl TargetFs {
         self.cwd_fd
     }
 
-    /// Duplicate the target's `dirfd` into this process via pidfd_getfd(2)
-    /// (Linux 5.6+), with an exact task proc-descriptor fallback. The duplicate shares the open file description, so it
-    /// references the same directory inode even if the target (or a sibling)
-    /// closes or renames things afterwards.
+    /// A reference to the directory the target's `dirfd` names, which
+    /// stays that directory even if the target (or a sibling) closes or
+    /// renames things afterwards.
     pub fn dup_dirfd(&self, dirfd: i32) -> io::Result<RawFd> {
-        if crate::broker::is_connected() {
-            return crate::broker::duplicate_fd(self.pid, dirfd);
-        }
+        self.pin_dirfd(dirfd).map(|(fd, _)| fd)
+    }
+
+    /// `dup_dirfd`, and whether the ancestor broker was asked for it.
+    ///
+    /// The directory is opened through the exact task's `fd/N` link, as its
+    /// cwd and root are: the link leads to the open directory itself, not
+    /// to a path, and needs the read access those links need, which Yama's
+    /// ptrace scope does not restrict. Every `unlinkat(dirfd, ...)` used
+    /// to cost a round trip to the keeper for a pidfd_getfd(2) duplicate
+    /// instead, which is what `rm -r` and every other tree walk send. The
+    /// broker is still asked where the link cannot be opened as a
+    /// directory: its duplicate then says what the descriptor is.
+    fn pin_dirfd(&self, dirfd: i32) -> io::Result<(RawFd, bool)> {
         let name = CString::new(format!("fd/{dirfd}"))?;
-        open_task_directory(self.procfd, &name).ok_or_else(io::Error::last_os_error)
+        if let Some(fd) = open_task_directory(self.procfd, &name) {
+            return Ok((fd, false));
+        }
+        let unopened = io::Error::last_os_error();
+        if crate::broker::is_connected() {
+            return crate::broker::duplicate_fd(self.pid, dirfd).map(|fd| (fd, true));
+        }
+        Err(unopened)
     }
 }
 
@@ -688,6 +705,7 @@ pub fn try_pinned(
     // bypassed and "/a/b" resolved against the SUPERVISOR'S root. The prefix
     // below is therefore rewritten RELATIVE to that root.
     let mut dup_base: Option<FdGuard> = None;
+    let mut brokered = false;
     let base: RawFd = if bytes.first() == Some(&b'/') {
         while prefix.first() == Some(&b'/') {
             prefix = &prefix[1..]; // "///a/" -> "a/"
@@ -700,19 +718,22 @@ pub fn try_pinned(
                 .cwd()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no cwd fd"))?,
             Some(fd) => {
-                let g = FdGuard(tfs.dup_dirfd(fd)?);
+                let (pinned, asked_broker) = tfs.pin_dirfd(fd)?;
+                let g = FdGuard(pinned);
                 let raw_fd = g.0;
                 dup_base = Some(g);
+                brokered = asked_broker;
                 raw_fd
             }
         }
     };
 
-    // The ancestor broker obtains its own pidfd when duplicating an explicit
-    // dirfd. Revalidate after that round trip so PID reuse cannot select a
+    // The ancestor broker obtains its own pidfd when it is asked to
+    // duplicate an explicit dirfd. Revalidate after that round trip so PID reuse cannot select a
     // descriptor belonging to a different process (#6). Without one, the
     // check after pinning already covers every descriptor in use (#320).
     if dup_base.is_some()
+        && brokered
         && notify_fd >= 0
         && !crate::supervisor::notif_id_valid(notify_fd, notify_id)
     {

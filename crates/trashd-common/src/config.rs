@@ -349,13 +349,24 @@ impl Config {
     /// The verdict is for this path alone: a directory's entries are judged
     /// by their own paths (common-policy-1, common-policy-2).
     pub fn exclusion(&self, path: &Path) -> Option<ExclusionKind> {
+        self.exclusion_at(path, None)
+    }
+
+    /// `exclusion` for a path whose directory the caller holds open as
+    /// `parent`: per-directory policies are then looked for relative to
+    /// that descriptor (`local_trust::read_local_config`).
+    pub fn exclusion_at(
+        &self,
+        path: &Path,
+        parent: Option<std::os::fd::RawFd>,
+    ) -> Option<ExclusionKind> {
         // Global never_trash is an unconditional veto. A local policy cannot
         // change it, so excluded paths need no filesystem policy walk.
         if pattern_matches_any(&self.never_trash, path) {
             return Some(ExclusionKind::NeverTrash);
         }
         // Check per-directory .trashd.toml overrides
-        if let Some(local) = Self::load_local_config(path) {
+        if let Some(local) = Self::local_config_for(path, parent) {
             // Local never_trash wins first
             if !local.never_trash.is_empty() && pattern_matches_any(&local.never_trash, path) {
                 return Some(ExclusionKind::NeverTrash);
@@ -405,6 +416,34 @@ impl Config {
             .any(|pattern| pattern_covers_descendants(pattern) && pattern_matches(pattern, &path))
     }
 
+    /// `load_local_config`, reusing what the last lookup found for the
+    /// same directory where the process asked for that
+    /// (`reuse_local_policy`). The walk opens `.trashd.toml` in every
+    /// ancestor up to `/` and parses the one it finds; `rm` ran it twice
+    /// for each of the thousand files it removes from one directory.
+    fn local_config_for(
+        path: &Path,
+        parent: Option<std::os::fd::RawFd>,
+    ) -> Option<std::rc::Rc<LocalConfig>> {
+        let dir = path.parent()?;
+        let now = std::time::Instant::now();
+        let reusable = LOCAL_POLICY_REUSE.get();
+        let recent = LOCAL_POLICY.with_borrow(|slot| match slot {
+            Some((known, read, local))
+                if known == dir && now.saturating_duration_since(*read) < reusable =>
+            {
+                Some(local.clone())
+            }
+            _ => None,
+        });
+        if let Some(local) = recent {
+            return local;
+        }
+        let local = Self::load_local_config(path, parent);
+        LOCAL_POLICY.set(Some((dir.to_path_buf(), now, local.clone())));
+        local
+    }
+
     /// Look for a .trashd.toml in the file's parent directory (or ancestors).
     ///
     /// Walks all the way to the filesystem root: a fixed 5-level cap silently
@@ -412,9 +451,14 @@ impl Config {
     /// real deletes again. Trust note: a .trashd.toml is repo-controlled
     /// content; its `only_trash` whitelist can cause REAL DELETES of anything
     /// not listed. Only place one in trees you control.
-    fn load_local_config(path: &Path) -> Option<LocalConfig> {
+    fn load_local_config(
+        path: &Path,
+        parent: Option<std::os::fd::RawFd>,
+    ) -> Option<std::rc::Rc<LocalConfig>> {
         use crate::local_trust::{LocalConfigFile, read_local_config};
         let mut dir = path.parent()?;
+        // How many levels above the caller's open directory `dir` is.
+        let mut above = 0usize;
         loop {
             // A PRESENT local policy that cannot be trusted, read or parsed
             // must not fall through to an ancestor's narrower (possibly
@@ -422,8 +466,19 @@ impl Config {
             // REAL delete. Treat it as "no local policy" and stop the walk,
             // with a diagnostic that never echoes file content (#198).
             let config_path = dir.join(".trashd.toml");
-            match read_local_config(dir) {
+            // The policy parsed last, if this is its file: unchanged, it is
+            // not read and parsed again.
+            let parsed = PARSED_POLICY.with_borrow(|parsed| {
+                parsed
+                    .as_ref()
+                    .filter(|(file, _, _)| *file == config_path)
+                    .map(|(_, version, local)| (*version, local.clone()))
+            });
+            let at = parent.map(|parent| (parent, above));
+            above += 1;
+            match read_local_config(dir, parsed.as_ref().map(|(version, _)| version), at) {
                 LocalConfigFile::Absent => {}
+                LocalConfigFile::Unchanged => return parsed.map(|(_, local)| local),
                 LocalConfigFile::Ignored(reason) => {
                     warn_local_once(&config_path, || {
                         format!(
@@ -433,7 +488,7 @@ impl Config {
                     });
                     return None;
                 }
-                LocalConfigFile::Content(content) => {
+                LocalConfigFile::Content(content, version) => {
                     let mut local = match toml::from_str::<LocalConfig>(&content) {
                         Ok(local) => local,
                         Err(e) => {
@@ -449,6 +504,8 @@ impl Config {
                     };
                     local.never_trash = sanitize_patterns(&local.never_trash, "never_trash");
                     local.only_trash = sanitize_patterns(&local.only_trash, "only_trash");
+                    let local = std::rc::Rc::new(local);
+                    PARSED_POLICY.set(Some((config_path, version, local.clone())));
                     return Some(local);
                 }
             }
@@ -522,6 +579,50 @@ struct LocalConfig {
     never_trash: Vec<String>,
     #[serde(default)]
     only_trash: Vec<String>,
+}
+
+/// The local policy of one directory, when it was read, and the directory.
+type RecentLocalPolicy = (
+    PathBuf,
+    std::time::Instant,
+    Option<std::rc::Rc<LocalConfig>>,
+);
+
+/// A parsed policy file: its path, the version that was parsed, and the
+/// policy.
+type ParsedPolicy = (
+    PathBuf,
+    crate::local_trust::PolicyVersion,
+    std::rc::Rc<LocalConfig>,
+);
+
+thread_local! {
+    /// The policy file parsed last (`load_local_config`).
+    static PARSED_POLICY: std::cell::RefCell<Option<ParsedPolicy>> =
+        const { std::cell::RefCell::new(None) };
+    static LOCAL_POLICY: std::cell::RefCell<Option<RecentLocalPolicy>> =
+        const { std::cell::RefCell::new(None) };
+    /// How long a directory's local policy is reused: not at all, unless
+    /// the process asks (`reuse_local_policy`).
+    static LOCAL_POLICY_REUSE: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+/// Let this thread reuse the local policy (`.trashd.toml`) it found for a
+/// directory for `window`, instead of walking to the filesystem root again
+/// for every path in it. For a process that lives for one command, such as
+/// `rm`. A process that serves others for hours (the supervisor, and the
+/// preload, which has its own lookup) must see a policy change on the next
+/// delete (#283, #285): a whitelist that was just removed would otherwise
+/// still delete for real.
+pub fn reuse_local_policy(window: std::time::Duration) {
+    LOCAL_POLICY_REUSE.set(window);
+}
+
+/// The window `reuse_local_policy` set, which the store applies to the
+/// resolved path of an operand's directory as well.
+pub(crate) fn reuse_window() -> std::time::Duration {
+    LOCAL_POLICY_REUSE.get()
 }
 
 /// Check if a path matches any pattern in the list.
@@ -1189,5 +1290,114 @@ mod tests {
         cfg.never_trash = Vec::new();
         assert!(!cfg.should_skip(&proj.join("main.rs")));
         assert!(cfg.should_skip(&proj.join("main.c")));
+    }
+
+    #[test]
+    fn a_directorys_local_policy_is_reused_briefly() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().canonicalize().unwrap();
+        let policy = dir.join(".trashd.toml");
+        std::fs::write(&policy, "never_trash = [\"*.txt\"]\n").unwrap();
+        let config = Config {
+            never_trash: Vec::new(),
+            ..Config::default()
+        };
+        LOCAL_POLICY_REUSE.set(std::time::Duration::from_secs(60));
+        assert!(config.exclusion(&dir.join("a.txt")).is_some());
+        // Within the window the same directory is not walked again...
+        std::fs::remove_file(&policy).unwrap();
+        assert!(config.exclusion(&dir.join("b.txt")).is_some());
+        // ...another directory is looked up for itself...
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        assert!(config.exclusion(&dir.join("sub/c.txt")).is_none());
+        // ...and an expired answer is read again.
+        LOCAL_POLICY_REUSE.set(std::time::Duration::ZERO);
+        assert!(config.exclusion(&dir.join("d.txt")).is_none());
+    }
+
+    // An unchanged policy file is parsed once; a change to it, even one
+    // that keeps its size and modification time, is read at once.
+    #[test]
+    fn an_unchanged_local_policy_is_not_parsed_again() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().canonicalize().unwrap();
+        let policy = dir.join(".trashd.toml");
+        let file = dir.join("victim.txt");
+        std::fs::write(&policy, "never_trash = [\"*.txt\"]\n").unwrap();
+        let first = Config::load_local_config(&file, None).unwrap();
+        let again = Config::load_local_config(&file, None).unwrap();
+        assert!(std::rc::Rc::ptr_eq(&first, &again), "parsed twice");
+        let stamp = std::fs::metadata(&policy).unwrap().modified().unwrap();
+        std::fs::write(&policy, "never_trash = [\"*.log\"]\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&policy)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        let changed = Config::load_local_config(&file, None).unwrap();
+        assert_eq!(changed.never_trash, ["*.log"]);
+        // Another directory's policy is its own.
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/.trashd.toml"), "only_trash = [\"*.rs\"]\n").unwrap();
+        let other = Config::load_local_config(&dir.join("sub/x"), None).unwrap();
+        assert_eq!(other.only_trash, ["*.rs"]);
+        std::fs::remove_file(&policy).unwrap();
+        assert!(Config::load_local_config(&file, None).is_none());
+    }
+
+    // From an open directory, a policy is found in it and in each
+    // directory above it, as it is by path.
+    #[test]
+    fn local_policies_are_found_from_an_open_directory() {
+        use std::os::fd::AsRawFd;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let deep = root.join("a/b/c");
+        std::fs::create_dir_all(&deep).unwrap();
+        let file = deep.join("victim.txt");
+        let parent = std::fs::File::open(&deep).unwrap();
+        let from = |parent: Option<i32>| {
+            Config::load_local_config(&file, parent).map(|local| local.never_trash.clone())
+        };
+        // None anywhere: the walk ends at the root either way.
+        assert_eq!(from(Some(parent.as_raw_fd())), from(None));
+        std::fs::write(
+            root.join("a/.trashd.toml"),
+            "never_trash = [\"*.two-up\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            from(Some(parent.as_raw_fd())),
+            Some(vec!["*.two-up".to_owned()])
+        );
+        assert_eq!(from(None), Some(vec!["*.two-up".to_owned()]));
+        // The nearest one wins.
+        std::fs::write(deep.join(".trashd.toml"), "never_trash = [\"*.here\"]\n").unwrap();
+        assert_eq!(
+            from(Some(parent.as_raw_fd())),
+            Some(vec!["*.here".to_owned()])
+        );
+        // A present policy that is not trusted stops the walk here too.
+        std::fs::remove_file(deep.join(".trashd.toml")).unwrap();
+        std::os::unix::fs::symlink(root.join("a/.trashd.toml"), deep.join(".trashd.toml")).unwrap();
+        assert_eq!(from(Some(parent.as_raw_fd())), None);
+        assert_eq!(from(None), None);
+        // And through the store's entry point.
+        std::fs::remove_file(deep.join(".trashd.toml")).unwrap();
+        let config = Config {
+            never_trash: Vec::new(),
+            ..Config::default()
+        };
+        assert!(
+            config
+                .exclusion_at(&deep.join("x.two-up"), Some(parent.as_raw_fd()))
+                .is_some()
+        );
+        assert!(
+            config
+                .exclusion_at(&deep.join("x.other"), Some(parent.as_raw_fd()))
+                .is_none()
+        );
     }
 }

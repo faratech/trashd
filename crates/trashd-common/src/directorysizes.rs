@@ -14,6 +14,7 @@ use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+#[cfg(test)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -161,6 +162,7 @@ fn scan_cache(content: &str, mut visit: impl FnMut(&[u8])) -> bool {
     malformed
 }
 
+#[cfg(test)]
 fn cache_is_malformed(content: &str) -> bool {
     scan_cache(content, |_| {})
 }
@@ -341,8 +343,9 @@ fn rebuild(
                 continue;
             }
             // mtime of the .trashinfo file per spec (NOT the directory)
-            let mtime = match crate::fdops::metadata_nofollow_at(info.as_raw_fd(), &sidecar) {
-                Ok(metadata) => metadata.mtime(),
+            // One fstatat: only the time is wanted.
+            let mtime = match crate::fdops::stat_nofollow_at(info.as_raw_fd(), &sidecar) {
+                Ok(stat) => stat.st_mtime,
                 Err(_) => continue,
             };
             let size = match previous.get(id) {
@@ -436,7 +439,9 @@ pub(crate) fn record_directory(
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(_) => return rebuild_locked(&pinned, locked.root()),
     };
-    if cache_is_malformed(&content) {
+    // One pass answers both: is the cache sound, and has this name a row.
+    let mut listed = false;
+    if scan_cache(&content, |row| listed |= row == name.as_bytes()) {
         return rebuild_locked(&pinned, locked.root());
     }
     let directory = CString::new(name.as_bytes())?;
@@ -445,9 +450,22 @@ pub(crate) fn record_directory(
     }
     let mut sidecar = name.as_bytes().to_vec();
     sidecar.extend_from_slice(b".trashinfo");
-    let mtime =
-        crate::fdops::metadata_nofollow_at(locked.info().as_raw_fd(), &CString::new(sidecar)?)?
-            .mtime();
+    let mtime = crate::fdops::stat_nofollow_at(locked.info().as_raw_fd(), &CString::new(sidecar)?)?
+        .st_mtime;
+    let row = format!("{size} {mtime} {}\n", encode_name(name.as_bytes()));
+    // A new id has no row yet, which is nearly every call: its row is
+    // appended. Rewriting the cache for each directory made an `rm -rf`
+    // through the supervisor, where every emptied directory is an entry
+    // of its own, copy the whole cache once per directory under the
+    // store's lock. A cache that does not end a line, or that changed
+    // since it was read, is rewritten as before.
+    if !listed
+        && !content.is_empty()
+        && content.ends_with('\n')
+        && append_row_at(locked.root_dir(), content.len() as u64, row.as_bytes())?
+    {
+        return Ok(());
+    }
     let mut data = String::with_capacity(content.len() + 64);
     for line in content.lines().filter(|line| !line.is_empty()) {
         // parse_cache accepted every line, so each has three fields.
@@ -456,11 +474,35 @@ pub(crate) fn record_directory(
             data.push('\n');
         }
     }
-    data.push_str(&format!(
-        "{size} {mtime} {}\n",
-        encode_name(name.as_bytes())
-    ));
+    data.push_str(&row);
     replace_cache_at(locked.root_dir(), data.as_bytes())
+}
+
+/// Append `row` to the cache of `root` if it still is the regular file of
+/// `expected` bytes that was read. One write of one short line: a reader
+/// sees the row or does not, and a row cut short by a crash makes the
+/// cache malformed, which the next writer repairs. False when the cache
+/// is not that file any more.
+fn append_row_at(root: &fs::File, expected: u64, row: &[u8]) -> io::Result<bool> {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    let fd = unsafe {
+        libc::openat(
+            root.as_raw_fd(),
+            c"directorysizes".as_ptr(),
+            libc::O_WRONLY | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Ok(false);
+    }
+    let mut cache = unsafe { fs::File::from_raw_fd(fd) };
+    let metadata = cache.metadata()?;
+    if !metadata.is_file() || metadata.len() != expected {
+        return Ok(false);
+    }
+    cache.write_all(row)?;
+    Ok(true)
 }
 
 fn rebuild_locked(pinned: &Pinned<'_>, trash_dir: &Path) -> io::Result<()> {
@@ -506,8 +548,12 @@ fn decode_name(s: &str) -> Vec<u8> {
         if b == b'%' {
             match (chars.next(), chars.next()) {
                 (Some(hi), Some(lo)) => {
-                    if let Ok(val) =
-                        u8::from_str_radix(std::str::from_utf8(&[hi, lo]).unwrap_or(""), 16)
+                    // Two hex digits exactly: from_str_radix also takes a
+                    // sign, so "%+F" decoded as a byte (as #223 in trashinfo).
+                    if hi.is_ascii_hexdigit()
+                        && lo.is_ascii_hexdigit()
+                        && let Ok(val) =
+                            u8::from_str_radix(std::str::from_utf8(&[hi, lo]).unwrap_or(""), 16)
                     {
                         bytes.push(val);
                     } else {
@@ -941,12 +987,17 @@ mod tests {
         add(b"second", 9000);
         write_cache(root).unwrap();
         add(b"third \xff%", 20000);
+        // A new name's row is appended to the cache that is there...
+        let before = fs::metadata(root.join("directorysizes")).unwrap();
         record_directory(
             &lock(root),
             OsStr::from_bytes(b"third \xff%"),
             dir_size_bytes(&root.join("files").join(OsStr::from_bytes(b"third \xff%"))),
         )
         .unwrap();
+        let appended = fs::metadata(root.join("directorysizes")).unwrap();
+        assert_eq!(appended.ino(), before.ino(), "the cache was rewritten");
+        assert!(appended.len() > before.len());
         let recorded = read_cache(root);
         write_cache(root).unwrap();
         let rebuilt = read_cache(root);
@@ -969,6 +1020,15 @@ mod tests {
         .unwrap();
         let content = fs::read_to_string(root.join("directorysizes")).unwrap();
         assert_eq!(content.lines().filter(|l| l.ends_with(" first")).count(), 1);
+        // ...and one that does not end its last line is rewritten whole.
+        fs::write(root.join("directorysizes"), content.trim_end_matches('\n')).unwrap();
+        add(b"fourth", 10);
+        record_directory(&lock(root), OsStr::new("fourth"), 4096).unwrap();
+        let content = fs::read_to_string(root.join("directorysizes")).unwrap();
+        assert_eq!(content.lines().count(), 4);
+        assert!(content.ends_with(" fourth\n"));
+        fs::remove_dir_all(root.join("files/fourth")).unwrap();
+        fs::remove_file(root.join("info/fourth.trashinfo")).unwrap();
         assert!(read_cache(root)[b"first".as_slice()].size > rebuilt[b"first".as_slice()].size);
         // Non-directories are not cached.
         fs::write(root.join("files/plain"), b"x").unwrap();
@@ -1007,5 +1067,12 @@ mod tests {
             cache.contains_key(raw_id),
             "non-UTF-8 entry dropped from cache: {cache:?}"
         );
+    }
+
+    #[test]
+    fn decode_name_takes_two_hex_digits_only() {
+        assert_eq!(decode_name("a%20b"), b"a b");
+        assert_eq!(decode_name("%+F"), b"%+F");
+        assert_eq!(decode_name("%-1"), b"%-1");
     }
 }

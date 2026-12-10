@@ -161,6 +161,18 @@ fn supervise_loop(mut supervisor_pid: libc::pid_t, notif_fd: i32, broker_fd: i32
             "unknown status".to_string()
         };
 
+        // What the dead supervisor had received and not answered cannot be
+        // received again: its targets would wait in their deletes until
+        // they were killed. Its record says which, and how far each got.
+        for (notif, moved) in crate::inflight::take_abandoned() {
+            if moved {
+                // In the trash already: the delete succeeded.
+                let _ = supervisor::respond_success(notif_fd, notif.id);
+            } else {
+                supervisor::decline(notif_fd, &notif);
+            }
+        }
+
         // Every filtered task has exited: there is nothing left to
         // supervise, and a replacement would only exit again every 250 ms.
         if supervisor::listener_done(notif_fd, 0) {
@@ -223,12 +235,11 @@ fn supervise_loop(mut supervisor_pid: libc::pid_t, notif_fd: i32, broker_fd: i32
 
 /// Drain all pending notifications by responding CONTINUE.
 ///
-/// KNOWN LIMIT: a notification the DEAD supervisor had already dequeued but
-/// not answered cannot be re-received (NOTIF_RECV dequeues); the kernel only
-/// flushes waiters with ENOSYS when the LAST listener fd closes, and this
-/// process deliberately holds one open to stay useful. Such a delete would
-/// hang until the target dies. Accepted: requires a supervisor crash mid-
-/// handle, which is exactly the failure this watchdog exists to bound.
+/// A notification the DEAD supervisor had already dequeued but not answered
+/// cannot be re-received (NOTIF_RECV dequeues); the kernel only flushes
+/// waiters with ENOSYS when the LAST listener fd closes, and this process
+/// deliberately holds one open to stay useful. Those are answered from the
+/// supervisor's own record instead (`inflight`), before this runs.
 fn drain_declining(fd: i32) {
     loop {
         // Older notification ioctls ignore O_NONBLOCK. Check readiness before

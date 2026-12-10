@@ -62,13 +62,12 @@ pub(crate) fn base_within(name: &str, name_max: usize) -> &str {
     &name[..name.floor_char_boundary(name_max.saturating_sub(SUFFIX_ROOM))]
 }
 
-/// NAME_MAX of the filesystem holding `dir`, at most 255.
-pub(crate) fn name_max(dir: &std::path::Path) -> usize {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(dir) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
-        return DEFAULT_NAME_MAX;
-    };
-    match unsafe { libc::pathconf(dir.as_ptr(), libc::_PC_NAME_MAX) } {
+/// NAME_MAX of the filesystem holding the open directory `dir`, at most
+/// 255. Asked of the descriptor the claim is made through: by path it was
+/// one more full resolution per trashed file, of a name a FUSE or NFS
+/// server may resolve differently each time.
+pub(crate) fn name_max(dir: std::os::fd::RawFd) -> usize {
+    match unsafe { libc::fpathconf(dir, libc::_PC_NAME_MAX) } {
         max if max > 0 => (max as usize).min(DEFAULT_NAME_MAX),
         _ => DEFAULT_NAME_MAX,
     }

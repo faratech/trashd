@@ -251,11 +251,39 @@ impl TrashStore {
         // entry then has no readable sidecar and is reported as an orphan,
         // so list/empty/purge still see the stranded data (#403). Other
         // read failures still fail the scan loudly.
-        let info_entries = match read_info.as_ref().map(fs::read_dir) {
-            Some(Ok(entries)) => Some(entries),
-            None => None,
-            Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Some(Err(e)) => return Err(e.into()),
+        //
+        // An exact id names its sidecar: it is looked up, with the one
+        // other leaf whose stem the id can be. Listing info/ for it read
+        // every name of a large trash to restore or purge one entry.
+        type Listed = Box<dyn Iterator<Item = std::io::Result<(std::ffi::OsString, PathBuf)>>>;
+        let info_entries: Option<Listed> = match (only_id, read_info.as_ref()) {
+            (_, None) => None,
+            (Some(id), Some(read_info)) => {
+                let mut sidecar = id.to_os_string();
+                sidecar.push(".trashinfo");
+                let mut found = Vec::new();
+                for name in [sidecar, id.to_os_string()] {
+                    if Path::new(&name).file_stem() != Some(id) {
+                        continue;
+                    }
+                    let path = read_info.join(&name);
+                    match fs::symlink_metadata(&path) {
+                        Ok(_) => found.push(Ok((name, path))),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Some(Box::new(found.into_iter()))
+            }
+            (None, Some(read_info)) => match fs::read_dir(read_info) {
+                Ok(entries) => {
+                    Some(Box::new(entries.map(|entry| {
+                        entry.map(|entry| (entry.file_name(), entry.path()))
+                    })))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            },
         };
 
         // IDs with a readable sidecar, recorded BEFORE the pattern filter:
@@ -265,8 +293,7 @@ impl TrashStore {
         let mut seen_ids = std::collections::HashSet::new();
 
         for entry in info_entries.into_iter().flatten() {
-            let entry = entry?;
-            let raw_filename = entry.file_name();
+            let (raw_filename, sidecar_path) = entry?;
             // Compare raw stems: a lossy ID can collapse distinct filenames,
             // and even the unusual ".trashinfo" leaf has file_stem semantics
             // that must agree with the full scan below.
@@ -281,13 +308,11 @@ impl TrashStore {
             }
             // The on-disk stem in raw bytes: the String ID is lossy for
             // non-UTF-8 names, and paths built from it point nowhere (#247).
-            let raw_stem = entry
-                .path()
+            let raw_stem = sidecar_path
                 .file_stem()
                 .map(|s| s.to_os_string())
                 .unwrap_or_default();
             // Read through the (pinned) directory; record the real path.
-            let sidecar_path = entry.path();
             let info_path = info_dir.join(&raw_filename);
 
             let id = filename
@@ -378,14 +403,26 @@ impl TrashStore {
         // Scan files/ for entries without matching .trashinfo.
         if let Some(read_files) = read_files.as_ref().filter(|read_files| read_files.exists()) {
             let known_ids = seen_ids;
-            if let Ok(file_entries) = fs::read_dir(read_files) {
-                for fe in file_entries.flatten() {
-                    let raw_name = fe.file_name();
-                    if let Some(id) = only_id
-                        && raw_name != id
-                    {
-                        continue;
-                    }
+            // An exact id names its data too.
+            type Data = Box<dyn Iterator<Item = (std::ffi::OsString, PathBuf)>>;
+            let file_entries: Option<Data> = match only_id {
+                Some(id) => {
+                    let path = read_files.join(id);
+                    let found = fs::symlink_metadata(&path)
+                        .is_ok()
+                        .then(|| (id.to_os_string(), path));
+                    Some(Box::new(found.into_iter()))
+                }
+                None => fs::read_dir(read_files).ok().map(|entries| {
+                    Box::new(
+                        entries
+                            .flatten()
+                            .map(|entry| (entry.file_name(), entry.path())),
+                    ) as Data
+                }),
+            };
+            if let Some(file_entries) = file_entries {
+                for (raw_name, data_path) in file_entries {
                     if !known_ids.contains(&raw_name) {
                         let name = raw_name.to_string_lossy().into_owned();
                         // Apply pattern filter to orphans too
@@ -397,7 +434,6 @@ impl TrashStore {
                         // Real on-disk paths in raw bytes (#247); reads go
                         // through the (pinned) directories.
                         let trashed_path = files_dir.join(&raw_name);
-                        let data_path = fe.path();
                         let mut raw_info_name = raw_name.clone();
                         raw_info_name.push(".trashinfo");
                         let info_path = info_dir.join(&raw_info_name);
@@ -781,7 +817,13 @@ impl TrashStore {
 /// older entries the sidecar's mtime from when it was published: the
 /// filesystem's coarse clock can tie those (#345).
 pub(super) fn newest_first(entries: &mut [TrashEntry]) {
-    entries.sort_by_key(|entry| {
+    newest_first_by(entries, |entry| entry);
+}
+
+/// `newest_first` for entries that each carry something along.
+pub(super) fn newest_first_by<T>(items: &mut [T], entry: impl Fn(&T) -> &TrashEntry) {
+    items.sort_by_key(|item| {
+        let entry = entry(item);
         let published = entry.sidecar_version.map(|version| {
             i128::from(version.modified.0) * 1_000_000_000 + i128::from(version.modified.1)
         });

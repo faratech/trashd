@@ -96,6 +96,9 @@ const SECCOMP_RET_ERRNO_ENOSYS: u32 = SECCOMP_RET_ERRNO | 38; // ENOSYS
 // seccomp constants
 pub const SECCOMP_SET_MODE_FILTER: libc::c_uint = 1;
 pub const SECCOMP_FILTER_FLAG_NEW_LISTENER: libc::c_ulong = 1 << 3;
+/// Linux 5.19+: once the supervisor has received a notification, only a
+/// fatal signal interrupts the target's wait for the answer.
+pub const SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV: libc::c_ulong = 1 << 5;
 
 /// A BPF instruction (struct sock_filter).
 #[repr(C)]
@@ -413,14 +416,25 @@ pub fn install_filter(cookie: [u32; 4]) -> io::Result<i32> {
         filter: filter.as_ptr(),
     };
 
-    let fd = unsafe {
+    let install = |flags: libc::c_ulong| unsafe {
         libc::syscall(
             libc::SYS_seccomp,
             SECCOMP_SET_MODE_FILTER as libc::c_long,
-            SECCOMP_FILTER_FLAG_NEW_LISTENER as libc::c_long,
+            flags as libc::c_long,
             &prog as *const SockFprog as libc::c_long,
         )
     };
+
+    // Without the killable wait, a caught signal (SIGCHLD, SIGWINCH, a
+    // stop) that arrives after the supervisor moved the entry but before
+    // it answered cancels the notification: the restarted syscall then
+    // finds nothing and reports ENOENT, or EINTR, for a delete that was
+    // trashed. Kernels before 5.19 reject the flag with EINVAL and keep
+    // the interruptible wait.
+    let mut fd = install(SECCOMP_FILTER_FLAG_NEW_LISTENER | SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV);
+    if fd < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+        fd = install(SECCOMP_FILTER_FLAG_NEW_LISTENER);
+    }
 
     if fd < 0 {
         Err(io::Error::last_os_error())

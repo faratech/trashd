@@ -8,6 +8,7 @@ mod cleanup;
 mod listing;
 pub use cleanup::CleanupReport;
 use cleanup::*;
+#[cfg(test)]
 use listing::newest_first;
 use sha2::{Digest, Sha256};
 use std::ffi::{CStr, CString, OsStr};
@@ -657,7 +658,11 @@ impl TrashStore {
         // size walk will count, we cannot know the true size — treat that as
         // over-limit (the user set this cap precisely to keep huge trees out of
         // the trash) rather than trusting the partial under-count.
-        if meta.is_dir() && self.config.max_dir_size_mb > 0 {
+        //
+        // A caller that goes on to trash the directory surveys its whole
+        // tree anyway and checks the cap against that (`check_dir_cap`);
+        // only a bare eligibility question pays for this bounded walk.
+        if !prepare_store && meta.is_dir() && self.config.max_dir_size_mb > 0 {
             let (dir_size_bytes, capped) = dir_size_capped(&abs_path);
             let dir_size_mb = dir_size_bytes / (1024 * 1024);
             // Compare exact bytes: truncating to whole MiB first accepted
@@ -682,8 +687,10 @@ impl TrashStore {
         let trash_dir = if self.isolated {
             self.home.clone()
         } else if prepare_store {
-            mounts::trash_dir_for_path_on(&abs_path, Some(meta.dev()), &self.home)
-                .ok_or_else(|| TrashError::Unremovable(io::Error::from_raw_os_error(libc::EBUSY)))?
+            self.selected_trash_dir(0, meta.dev(), &abs_path, meta.is_dir(), || {
+                mounts::trash_dir_for_path_on(&abs_path, Some(meta.dev()), &self.home)
+            })
+            .ok_or_else(|| TrashError::Unremovable(io::Error::from_raw_os_error(libc::EBUSY)))?
         } else {
             mounts::existing_trash_dir_for_path_on(&abs_path, Some(meta.dev()), &self.home)
         };
@@ -696,6 +703,88 @@ impl TrashStore {
         }
 
         Ok((abs_path, meta, trash_dir))
+    }
+
+    /// The trash root `select` picks for the operand `path` on `device`,
+    /// reused where the process asked for that (`config::reuse_local_policy`,
+    /// the `rm` shim) for the next operands of the same directory on the
+    /// same device: the selection stats the home trash, the mount point and
+    /// each candidate of the mount, some eight lookups for every file off
+    /// the home trash's device. A directory is always selected for itself:
+    /// it can be a mount root, which has no trash to go to. Whatever root
+    /// is named, its lock validates it before anything is written.
+    fn selected_trash_dir(
+        &self,
+        kind: u8,
+        device: u64,
+        path: &Path,
+        is_dir: bool,
+        select: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        type Selection = (
+            u8,
+            u64,
+            PathBuf,
+            PathBuf,
+            std::time::Instant,
+            Option<PathBuf>,
+        );
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<Selection>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let window = crate::config::reuse_window();
+        let Some(parent) = path.parent().filter(|_| !is_dir && !window.is_zero()) else {
+            return select();
+        };
+        let now = std::time::Instant::now();
+        let known = LAST.with_borrow(|last| match last {
+            Some((known_kind, known_device, directory, home, at, selected))
+                if (*known_kind, *known_device) == (kind, device)
+                    && directory == parent
+                    && *home == self.home
+                    && now.saturating_duration_since(*at) < window =>
+            {
+                Some(selected.clone())
+            }
+            _ => None,
+        });
+        if let Some(selected) = known {
+            return selected;
+        }
+        let selected = select();
+        LAST.set(Some((
+            kind,
+            device,
+            parent.to_path_buf(),
+            self.home.clone(),
+            now,
+            selected.clone(),
+        )));
+        selected
+    }
+
+    /// `max_dir_size_mb` for a directory whose tree was surveyed. A tree of
+    /// more entries than the eligibility walk counts is over the limit
+    /// whatever its size, as that walk has it (#223). The survey is the one
+    /// walk a trashed directory costs anyway: the cap used to be a second,
+    /// path-based walk before it (through /proc/self/fd in `trash_at`),
+    /// with one lstat by full path per entry.
+    fn check_dir_cap(&self, path: &Path, survey: &TreeSurvey) -> Result<(), TrashError> {
+        let limit_mb = self.config.max_dir_size_mb;
+        if limit_mb == 0 {
+            return Ok(());
+        }
+        if survey.entries > DIR_SIZE_MAX_FILES
+            || survey.apparent > limit_mb.saturating_mul(1024 * 1024)
+        {
+            return Err(TrashError::TooLarge {
+                path: path.to_path_buf(),
+                size_mb: survey.apparent / (1024 * 1024),
+                limit_mb,
+            });
+        }
+        Ok(())
     }
 
     /// The trash `path` (on `dev`) would go to, without preparing one.
@@ -726,6 +815,43 @@ impl TrashStore {
             || path.starts_with(trash_dir)
             || trash_dir.starts_with(path)
             || identity.is_some_and(|identity| self.trash_ancestry(trash_dir).contains(&identity))
+        {
+            return Err(TrashError::Refused(path.to_path_buf()));
+        }
+        Ok(())
+    }
+
+    /// Refuse an entry whose pinned parent is the trash root, its files/,
+    /// info/ or .trashd/ under whatever name the caller reached it: moved
+    /// into files/, a sidecar became an entry of its own and its entry an
+    /// orphan. `refuse_trash_itself` covers such an entry only when its
+    /// path says where it is. One fstat for an ordinary delete; the
+    /// trash's own directories are examined only when the parent is the
+    /// trash or one of its ancestors.
+    fn refuse_entry_of_trash(
+        &self,
+        parent_fd: RawFd,
+        path: &Path,
+        trash_dir: &Path,
+    ) -> Result<(), TrashError> {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(parent_fd, &mut stat) } != 0 {
+            return Ok(());
+        }
+        let parent = (stat.st_dev as u64, stat.st_ino as u64);
+        if !self.trash_ancestry(trash_dir).contains(&parent) {
+            return Ok(());
+        }
+        let own = [
+            trash_dir.to_path_buf(),
+            trash_dir.join("files"),
+            trash_dir.join("info"),
+            trash_dir.join(".trashd"),
+        ];
+        if own
+            .iter()
+            .filter_map(|directory| fs::metadata(directory).ok())
+            .any(|meta| (meta.dev(), meta.ino()) == parent)
         {
             return Err(TrashError::Refused(path.to_path_buf()));
         }
@@ -772,7 +898,7 @@ impl TrashStore {
         src_parent: RawFd,
         name: &CStr,
         id: &CStr,
-        source: &libc::stat,
+        source: &mut libc::stat,
     ) -> io::Result<(u64, u64)> {
         let locked = guard
             .as_ref()
@@ -795,7 +921,20 @@ impl TrashStore {
         let _lease = locked.lease_stages()?;
         claim_in_flight(claim)?;
         drop(guard.take());
-        let (stage, identity) = stage_copy_at(src_parent, name, state.as_raw_fd(), source)?;
+        // On the store's own filesystem a regular file needs no copy: it
+        // is here because the move's RENAME_NOREPLACE is not supported
+        // (NFS, 9p, FUSE without rename2), and a hard link is as exclusive.
+        // Each trashed file used to be read and written in full there, and
+        // one its user may unlink but not read could not be trashed at all.
+        let linked = if source.st_mode & libc::S_IFMT == libc::S_IFREG {
+            link_stage_at(src_parent, name, state.as_raw_fd(), source)
+        } else {
+            None
+        };
+        let (stage, identity) = match &linked {
+            Some(stage) => (stage.clone(), stat_identity(source)),
+            None => stage_copy_at(src_parent, name, state.as_raw_fd(), source, true)?,
+        };
         let published = (|| {
             let relocked = self
                 .lock_trash_root(trash_dir)
@@ -845,6 +984,15 @@ impl TrashStore {
                 *guard = Some(relocked);
                 // With its data the entry is an ordinary one.
                 unsafe { libc::flock(claim.as_raw_fd(), libc::LOCK_UN) };
+                // The entry is the source's own inode, whose links were
+                // counted (and its ctime set) by each step: the source is
+                // retired as the version the entry is now.
+                if linked.is_some()
+                    && let Ok(entry) = stat_at(files, id, libc::AT_SYMLINK_NOFOLLOW)
+                    && stat_identity(&entry) == identity
+                {
+                    *source = entry;
+                }
                 Ok(identity)
             }
             Err(error) => {
@@ -899,7 +1047,9 @@ impl TrashStore {
         let home_trash = self.home.clone();
         let trashinfo_path = Self::compute_trashinfo_path(&trash_dir, &abs_path, &home_trash);
         let mut info = TrashInfo::new(trashinfo_path);
-        info.command = command.map(|s| s.to_string());
+        // Only what the sidecar keeps: the whole command line was copied
+        // here for every operand of the command.
+        info.command = command.map(crate::trashinfo::recorded_command);
         info.pid = Some(std::process::id());
         // `meta` is lstat data: a symlink counts as itself, never its target
         // (walking the target could hang on a dead mount, #223).
@@ -913,6 +1063,7 @@ impl TrashStore {
             if let Some(mount) = survey.mount_in(&abs_path) {
                 return Err(TrashError::HoldsMount(mount));
             }
+            self.check_dir_cap(&abs_path, &survey)?;
             self.check_retention_cap(&abs_path, survey.apparent, &trash_dir)?;
             survey.sizes()
         } else {
@@ -1007,7 +1158,8 @@ impl TrashStore {
                     CString::new(parent.as_os_str().as_bytes()).map_err(io::Error::from)?;
                 // O_PATH: removing needs no read access to the parent.
                 let source_parent = open_directory_at(libc::AT_FDCWD, &parent, false, true)?;
-                let source = stat_at(source_parent.as_raw_fd(), &name, libc::AT_SYMLINK_NOFOLLOW)?;
+                let mut source =
+                    stat_at(source_parent.as_raw_fd(), &name, libc::AT_SYMLINK_NOFOLLOW)?;
                 if stat_identity(&source) != (meta.dev(), meta.ino()) {
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,
@@ -1032,7 +1184,7 @@ impl TrashStore {
                     source_parent.as_raw_fd(),
                     &name,
                     &id_name,
-                    &source,
+                    &mut source,
                 )?);
                 // The copy's data is synced; make its directory entry durable
                 // before the source can disappear.
@@ -1137,23 +1289,26 @@ impl TrashStore {
         // hash/size reads and the rename, so the sidecar must describe the
         // inode that actually landed in the trash.
         if !copy_done {
-            match crate::fdops::metadata_nofollow_at(files.as_raw_fd(), &id_name) {
-                Ok(dest_meta) if (dest_meta.dev(), dest_meta.ino()) != (meta.dev(), meta.ino()) => {
-                    sizes = if dest_meta.is_dir() {
+            // One fstatat on every move: the identity is all the usual
+            // case needs, and an O_PATH descriptor to read it through was
+            // an open and a close more.
+            match stat_at(files.as_raw_fd(), &id_name, libc::AT_SYMLINK_NOFOLLOW) {
+                Ok(landed) if stat_identity(&landed) != (meta.dev(), meta.ino()) => {
+                    let kind = landed.st_mode & libc::S_IFMT;
+                    let length = landed.st_size as u64;
+                    sizes = if kind == libc::S_IFDIR {
                         tree_sizes_at(files.as_raw_fd(), &id_name)
                     } else {
-                        EntrySizes::of_file(dest_meta.size())
+                        EntrySizes::of_file(length)
                     };
                     info.size = sizes.apparent;
-                    info.sha256 = if dest_meta.is_file()
-                        && hash_limit > 0
-                        && dest_meta.size() <= hash_limit
+                    info.sha256 = if kind == libc::S_IFREG && hash_limit > 0 && length <= hash_limit
                     {
                         hash_file_verified_at(
                             files.as_raw_fd(),
                             &id_name,
                             &self.config.hash_algorithm,
-                            (dest_meta.dev(), dest_meta.ino()),
+                            stat_identity(&landed),
                         )
                         .ok()
                     } else {
@@ -1285,13 +1440,16 @@ impl TrashStore {
         let fmt = stat.st_mode & libc::S_IFMT;
         let is_dir = fmt == libc::S_IFDIR;
         let file_dev = stat.st_dev as u64;
+        let identity = is_dir.then_some((file_dev, stat.st_ino as u64));
 
         // Eligibility on the display path (config semantics are path-based).
         // The trash, anything in it and its ancestors stay refused even
         // where excluded, as in prepare_source (cross-layer-5).
-        if let Some(kind) = self.exclusion(&display_path) {
+        // Local policies are looked for from the pinned parent.
+        if let Some(kind) = self.exclusion_from(&display_path, parent_fd) {
             let trash_dir = self.existing_trash_dir(&display_path, file_dev);
-            self.refuse_trash_itself(&display_path, None, &trash_dir)?;
+            self.refuse_trash_itself(&display_path, identity, &trash_dir)?;
+            self.refuse_entry_of_trash(parent_fd, &display_path, &trash_dir)?;
             return Err(TrashError::Excluded {
                 path: display_path,
                 kind,
@@ -1311,48 +1469,22 @@ impl TrashStore {
                 });
             }
         }
-        if is_dir && self.config.max_dir_size_mb > 0 {
-            // Walk the tree through OUR fd of it (/proc/self/fd view), not
-            // through any possibly-raced name.
-            let dfd = unsafe {
-                libc::openat(
-                    parent_fd,
-                    cname.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-                )
-            };
-            if dfd < 0 {
-                return Err(TrashError::Io(io::Error::last_os_error()));
-            }
-            let proc_link = format!("/proc/self/fd/{dfd}");
-            let (bytes, capped) = dir_size_capped(Path::new(&proc_link));
-            unsafe { libc::close(dfd) };
-            let dir_size_mb = bytes / (1024 * 1024);
-            if capped || bytes > self.config.max_dir_size_mb.saturating_mul(1024 * 1024) {
-                return Err(TrashError::TooLarge {
-                    path: display_path.clone(),
-                    size_mb: dir_size_mb,
-                    limit_mb: self.config.max_dir_size_mb,
-                });
-            }
-        }
-
         let home_trash = self.home.clone();
         let trash_dir = if self.isolated {
             home_trash.clone()
         } else {
             // A mount root cannot move: rename(2) would say busy (#368).
-            mounts::trash_dir_for_device(file_dev, &display_path, &home_trash)
-                .ok_or_else(|| TrashError::Unremovable(io::Error::from_raw_os_error(libc::EBUSY)))?
+            self.selected_trash_dir(1, file_dev, &display_path, is_dir, || {
+                mounts::trash_dir_for_device(file_dev, &display_path, &home_trash)
+            })
+            .ok_or_else(|| TrashError::Unremovable(io::Error::from_raw_os_error(libc::EBUSY)))?
         };
 
-        // Trash-self-target parity with trash() (#8).
-        if display_path == trash_dir
-            || display_path.starts_with(&trash_dir)
-            || trash_dir.starts_with(&display_path)
-        {
-            return Err(TrashError::Refused(display_path.clone()));
-        }
+        // Trash-self-target parity with trash() (#8), by identity too: the
+        // display path of a delete under a bind alias of the trash's parent
+        // names neither the trash nor anything in it.
+        self.refuse_trash_itself(&display_path, identity, &trash_dir)?;
+        self.refuse_entry_of_trash(parent_fd, &display_path, &trash_dir)?;
         // The retention size cap, as in trash(); a tree after its survey.
         if fmt == libc::S_IFREG {
             self.check_retention_cap(&display_path, stat.st_size as u64, &trash_dir)?;
@@ -1385,7 +1517,9 @@ impl TrashStore {
 
         let trashinfo_path = Self::compute_trashinfo_path(&trash_dir, &display_path, &home_trash);
         let mut info = TrashInfo::new(trashinfo_path);
-        info.command = command.map(|s| s.to_string());
+        // Only what the sidecar keeps: the whole command line was copied
+        // here for every operand of the command.
+        info.command = command.map(crate::trashinfo::recorded_command);
         info.pid = Some(std::process::id());
         // Directory size: walk OUR fd of the victim dir, not any name.
         let mut victim_sizes = if !is_dir {
@@ -1396,7 +1530,9 @@ impl TrashStore {
                 unsafe { libc::close(files_fd) };
                 return Err(TrashError::HoldsMount(mount));
             }
-            if let Err(error) = self.check_retention_cap(&display_path, survey.apparent, &trash_dir)
+            if let Err(error) = self
+                .check_dir_cap(&display_path, &survey)
+                .and_then(|()| self.check_retention_cap(&display_path, survey.apparent, &trash_dir))
             {
                 unsafe { libc::close(files_fd) };
                 return Err(error);
@@ -1563,7 +1699,7 @@ impl TrashStore {
                     parent_fd,
                     &cname,
                     &cid,
-                    &stat,
+                    &mut stat,
                 )?;
                 if unsafe { libc::fsync(files_fd) } != 0 {
                     return Err(io::Error::last_os_error());
@@ -2207,10 +2343,12 @@ impl TrashStore {
         let mut count = 0u64;
         let mut failed = 0u64;
         let mut cache = CacheRefresh::default();
+        let by_age = max_age_days.is_some();
+        // Isolation boundary (#428), matching purge_resolved and
+        // restore_resolved: an isolated store must not delete an entry
+        // that was resolved in another store's trash root.
+        let mut own = Vec::with_capacity(entries.len());
         for entry in entries {
-            // Isolation boundary (#428), matching purge_resolved and
-            // restore_resolved: an isolated store must not delete an entry
-            // that was resolved in another store's trash root.
             if self.isolated && entry.trash_root != self.home {
                 failed += 1;
                 crate::report_note(&format!(
@@ -2219,8 +2357,11 @@ impl TrashStore {
                 ));
                 continue;
             }
-            let deadline = self.entry_lock_deadline();
-            match self.purge_reporting_kind(entry, max_age_days.is_some(), deadline) {
+            own.push(entry);
+        }
+        let outcomes = self.purge_each(&own, by_age, || self.entry_lock_deadline());
+        for (entry, outcome) in own.iter().copied().zip(outcomes) {
+            match outcome {
                 Ok(was_directory) => cache.note_removal(entry, was_directory),
                 Err(e) => {
                     // A refused snapshot is not always a vanished entry: one
@@ -2307,7 +2448,7 @@ impl TrashStore {
             && meta.is_file()
             && let Some(left) = remaining(&meta)
         {
-            self.purge_not_due_until.set(Some(now + left));
+            self.purge_not_due_until.set(Some(not_due_until(now, left)));
             return Ok(());
         }
         // One purge at a time per home: concurrent runs each trimmed the full
@@ -2351,8 +2492,10 @@ impl TrashStore {
                 return Ok(());
             }
             let _ = marker.set_modified(std::time::SystemTime::now());
-            self.purge_not_due_until
-                .set(Some(now + std::time::Duration::from_secs(interval)));
+            self.purge_not_due_until.set(Some(not_due_until(
+                now,
+                std::time::Duration::from_secs(interval),
+            )));
         }
 
         self.auto_purge()
@@ -2404,16 +2547,23 @@ impl TrashStore {
         // ordinary entries. Explicit cleanup reports these failures instead.
         let _ = self.cleanup_unfinished_in_roots(roots);
 
-        let mut entries = Vec::new();
-        self.list_roots(roots, None, &mut entries)?;
+        // The listing stats every entry's data for its identity; the size
+        // cap below asks for the same metadata, which used to cost a
+        // second lstat per entry on every retention pass.
+        let mut listed = Vec::new();
+        self.visit_roots(roots, None, &mut |entry, metadata| {
+            listed.push((entry, metadata));
+        })?;
         let now = chrono::Local::now();
         // A DeletionDate in the future (clock skew, or media whose author
         // chose it) orders as "just deleted", never as newer than every real
         // entry (store-core-3). Only this pass's snapshots change.
-        for entry in &mut entries {
+        for (entry, _) in &mut listed {
             entry.info.deletion_date = entry.info.deletion_date.min(now);
         }
-        newest_first(&mut entries);
+        listing::newest_first_by(&mut listed, |(entry, _)| entry);
+        let (mut entries, scanned): (Vec<TrashEntry>, Vec<Option<fs::Metadata>>) =
+            listed.into_iter().unzip();
         if entries.is_empty() {
             return Ok(());
         }
@@ -2438,13 +2588,24 @@ impl TrashStore {
         // every item and the whole trash would be wiped.
         if max_age > 0 {
             // entries are newest-first, so iterate in reverse (oldest first)
-            for i in (0..entries.len()).rev() {
-                let age = now.signed_duration_since(entries[i].info.deletion_date);
-                if age.num_days() < max_age as i64 {
-                    continue; // don't break — multi-partition entries may not be perfectly sorted
-                }
+            // — all of them: multi-partition entries may not be perfectly
+            // sorted. What a day's deletes left expires together: they are
+            // purged like an `empty`, a root's entries under one hold of its
+            // lock (`purge_each`).
+            let expired: Vec<usize> = (0..entries.len())
+                .rev()
+                .filter(|&i| {
+                    now.signed_duration_since(entries[i].info.deletion_date)
+                        .num_days()
+                        >= max_age as i64
+                })
+                .collect();
+            let expiring: Vec<&TrashEntry> = expired.iter().map(|&i| &entries[i]).collect();
+            let outcomes = self.purge_each(&expiring, true, || lock_deadline);
+            for (i, outcome) in expired.into_iter().zip(outcomes) {
                 // A failed purge keeps its entry listed and counted (#106).
-                if purge(&entries[i]).is_ok() {
+                if let Ok(was_directory) = outcome {
+                    cache.borrow_mut().note_removal(&entries[i], was_directory);
                     purged[i] = true;
                     purge_count += 1;
                 }
@@ -2592,7 +2753,13 @@ impl TrashStore {
             let mut total_size = 0u64;
             for (i, entry) in entries.iter().enumerate() {
                 if !purged[i] && on_home_filesystem(&entry.trash_root) {
-                    sizes[i] = self.entry_disk_size(entry);
+                    // Compression in this pass changed what an entry
+                    // occupies: only then is it measured again.
+                    sizes[i] = if auto_compress {
+                        self.entry_disk_size(entry)
+                    } else {
+                        self.entry_disk_size_from_metadata(entry, scanned[i].as_ref())
+                    };
                     // An entry larger than the whole cap could only fit by
                     // purging it alone: counting it purged every other entry
                     // and then it too (store-core-2). Trashing one is refused;
@@ -2799,7 +2966,7 @@ impl TrashStore {
         by_age: bool,
         lock_deadline: std::time::Instant,
     ) -> Result<bool, TrashError> {
-        let (data_name, info_name) = entry_names(entry)?;
+        let (data_name, _) = entry_names(entry)?;
         // The entry lock goes through a files/ that follows no symlink too:
         // by path it opened and locked whatever a symlink named (security-1).
         let _data_lock = match open_store_child(&entry.trash_root, c"files")
@@ -2810,7 +2977,43 @@ impl TrashStore {
             Err(e) => return Err(e.into()),
         };
         let guard = self.lock_trash_root_repaired(&entry.trash_root)?;
-        let (data, sidecar) = self.validated_entry_metadata_locked(entry, &guard)?;
+        // Detach data and sidecar under the lock; delete them after releasing
+        // it (`Detached`, store-core-4). Raw syscalls throughout: the libc
+        // wrappers are hooked by the system-wide preload, which multiplied a
+        // large purge's syscalls by ~13 while only deciding to leave trash
+        // internals alone (#335).
+        // Detached through the lock's descriptors (security-1).
+        let mut detached = Detached::open_in(&guard)?;
+        let detaching =
+            self.detach_validated(entry, by_age, &guard, _data_lock.as_ref(), &mut detached);
+        drop(guard);
+        drop(_data_lock);
+        if let Err(error) = detached.remove() {
+            // Retention retries it; the entry itself is gone.
+            crate::report_note(&format!(
+                "trashd: warning: purged '{}' but could not delete all of its data yet ({error}); it is retried later",
+                crate::display::printable(&entry.id)
+            ));
+        }
+        detaching
+    }
+
+    /// The part of a purge that runs under the root lock `guard`: validate
+    /// `entry` against what the lock holds and move its data and sidecar
+    /// into `detached`, to be deleted once the lock is released. True when
+    /// the data was a directory. `data_lock` is the entry's lock, where its
+    /// data could be locked.
+    fn detach_validated(
+        &self,
+        entry: &TrashEntry,
+        by_age: bool,
+        guard: &RootMutationGuard,
+        data_lock: Option<&fs::File>,
+        detached: &mut Detached,
+    ) -> Result<bool, TrashError> {
+        let (data_name, info_name) = entry_names(entry)?;
+        let _data_lock = data_lock;
+        let (data, sidecar) = self.validated_entry_metadata_locked(entry, guard)?;
         // The lock serializes this purge only if it holds the data the root
         // lock just validated.
         if let (Some(lock), Some(data)) = (&_data_lock, &data)
@@ -2827,13 +3030,6 @@ impl TrashStore {
             return Err(TrashError::EntryNotFound(entry.id.clone()));
         }
         let was_directory = data.as_ref().is_some_and(|metadata| metadata.is_dir());
-        // Detach data and sidecar under the lock; delete them after releasing
-        // it (`Detached`, store-core-4). Raw syscalls throughout: the libc
-        // wrappers are hooked by the system-wide preload, which multiplied a
-        // large purge's syscalls by ~13 while only deciding to leave trash
-        // internals alone (#335).
-        // Detached through the lock's descriptors (security-1).
-        let mut detached = Detached::open_in(&guard)?;
         match data {
             Some(_) => detached.take_at(guard.files().as_raw_fd(), &data_name)?,
             None if data_absence_is_retired_at(guard.info().as_raw_fd(), &info_name) => {}
@@ -2845,21 +3041,104 @@ impl TrashStore {
                 .into());
             }
         }
-        let sidecar = match detached.take_at(guard.info().as_raw_fd(), &info_name) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+        match detached.take_at(guard.info().as_raw_fd(), &info_name) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(was_directory),
+        }
+    }
+
+    /// Purge `entries` in order, one result each (true for data that was a
+    /// directory). Runs of one root's entries share a hold of its lock
+    /// (`purge_batch_in_root`), a bounded number at a time: other writers
+    /// of the root get their turn between two batches. `lock_deadline`
+    /// says how long an entry purged by itself waits for its lock.
+    fn purge_each(
+        &self,
+        entries: &[&TrashEntry],
+        by_age: bool,
+        lock_deadline: impl Fn() -> std::time::Instant,
+    ) -> Vec<Result<bool, TrashError>> {
+        const BATCH: usize = 128;
+        let mut outcomes = Vec::with_capacity(entries.len());
+        for run in entries.chunk_by(|a, b| a.trash_root == b.trash_root) {
+            for batch in run.chunks(BATCH) {
+                let attempted = if batch.len() > 1 {
+                    self.purge_batch_in_root(&batch[0].trash_root, batch, by_age)
+                } else {
+                    vec![None]
+                };
+                for (entry, attempt) in batch.iter().zip(attempted) {
+                    outcomes.push(attempt.unwrap_or_else(|| {
+                        self.purge_reporting_kind(entry, by_age, lock_deadline())
+                    }));
+                }
+            }
+        }
+        outcomes
+    }
+
+    /// Purge `entries`, all of the trash root `root`, under one hold of its
+    /// lock: each is validated and detached as `purge_reporting_kind` does
+    /// it, and what was detached is deleted once the lock is released.
+    /// Taking the lock, with the descriptors it validates, for every entry
+    /// of an `empty` was some thirty syscalls each.
+    ///
+    /// One result per entry. None for an entry this did not attempt: its
+    /// data is locked right now (a compression, a restore), or the root
+    /// could not be locked. The caller purges those one by one, which waits
+    /// for the entry and reports what is wrong.
+    fn purge_batch_in_root(
+        &self,
+        root: &Path,
+        entries: &[&TrashEntry],
+        by_age: bool,
+    ) -> Vec<Option<Result<bool, TrashError>>> {
+        let unattempted = || entries.iter().map(|_| None).collect();
+        let Ok(guard) = self.lock_trash_root_repaired(root) else {
+            return unattempted();
         };
+        let Ok(mut detached) = Detached::open_in(&guard) else {
+            return unattempted();
+        };
+        #[cfg(test)]
+        PURGE_BATCHES.set(PURGE_BATCHES.get() + 1);
+        let now = std::time::Instant::now();
+        let mut locks = Vec::new();
+        let mut results = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let Ok((data_name, _)) = entry_names(entry) else {
+                results.push(None);
+                continue;
+            };
+            // Held under the root lock here, so only tried: waiting for an
+            // entry whose holder waits for this root would stall them both.
+            let data_lock = match lock_entry_file_at(guard.files().as_raw_fd(), &data_name, now) {
+                Ok(lock) => lock,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(_) => {
+                    results.push(None);
+                    continue;
+                }
+            };
+            results.push(Some(self.detach_validated(
+                entry,
+                by_age,
+                &guard,
+                data_lock.as_ref(),
+                &mut detached,
+            )));
+            locks.push(data_lock);
+        }
         drop(guard);
-        drop(_data_lock);
+        drop(locks);
         if let Err(error) = detached.remove() {
-            // Retention retries it; the entry itself is gone.
+            // Retention retries it; the entries themselves are gone.
             crate::report_note(&format!(
-                "trashd: warning: purged '{}' but could not delete all of its data yet ({error}); it is retried later",
-                crate::display::printable(&entry.id)
+                "trashd: warning: purged entries of '{}' but could not delete all of their data yet ({error}); it is retried later",
+                crate::display::printable_path(root)
             ));
         }
-        sidecar?;
-        Ok(was_directory)
+        results
     }
 
     /// Get per-partition trash status.
@@ -2983,6 +3262,15 @@ impl TrashStore {
         }
     }
 
+    /// `exclusion` for an entry of the open directory `parent`.
+    fn exclusion_from(&self, path: &Path, parent: RawFd) -> Option<ExclusionKind> {
+        if self.isolated {
+            self.config.exclusion_configured(path)
+        } else {
+            self.config.exclusion_at(path, Some(parent))
+        }
+    }
+
     fn exclusion(&self, path: &Path) -> Option<ExclusionKind> {
         if self.isolated {
             self.config.exclusion_configured(path)
@@ -3075,7 +3363,7 @@ fn unique_id_atomic(
     guard: &RootMutationGuard,
     base_name: &str,
 ) -> Result<(String, PathBuf, fs::File), TrashError> {
-    let name_max = crate::trash_id::name_max(&trash_dir.join("info"));
+    let name_max = crate::trash_id::name_max(guard.info().as_raw_fd());
     unique_id_atomic_within(trash_dir, guard, base_name, name_max)
 }
 
@@ -3655,7 +3943,7 @@ fn hash_reader(mut file: impl Read, algorithm: &str) -> io::Result<String> {
         "sha256" => {
             let mut hasher = Sha256::new();
             loop {
-                let n = file.read(&mut buf)?;
+                let n = read_retrying(&mut file, &mut buf)?;
                 if n == 0 {
                     break;
                 }
@@ -3674,7 +3962,7 @@ fn hash_reader(mut file: impl Read, algorithm: &str) -> io::Result<String> {
             // Default: xxhash (XXH3-128)
             let mut hasher = Xxh3::new();
             loop {
-                let n = file.read(&mut buf)?;
+                let n = read_retrying(&mut file, &mut buf)?;
                 if n == 0 {
                     break;
                 }
@@ -3751,6 +4039,8 @@ fn replace_sidecar_at(dir: RawFd, name: &CStr, info: &TrashInfo) -> io::Result<(
 struct TreeSurvey {
     /// The lengths of the tree's files.
     apparent: u64,
+    /// The entries listed in the tree, of every kind.
+    entries: u64,
     /// The blocks of its files and of its directories themselves, the root
     /// included, as `du -B1` counts them (store-metadata-9).
     allocated: u64,
@@ -3918,6 +4208,7 @@ impl SurveyLevel {
                 }
             }
             for (name, kind) in batch.drain(..) {
+                survey.entries += 1;
                 if kind == libc::DT_LNK {
                     continue;
                 }
@@ -4160,6 +4451,18 @@ fn directory_accounted_size(path: &Path, ceiling: Option<u64>, allocated: bool) 
     total
 }
 
+/// `read` that tries again when a signal interrupted it. On an `intr` NFS
+/// mount or a FUSE filesystem a signal handler's arrival otherwise dropped
+/// the hash at trash time, and failed its verification at restore.
+fn read_retrying(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
 /// Opt-in eligibility sizing reports whether the file-count cap was hit.
 /// When it was, the returned size is only a partial sum of the first
 /// `DIR_SIZE_MAX_FILES` entries — callers enforcing a size limit must treat a
@@ -4194,7 +4497,7 @@ fn dir_size_inner(path: &Path, total: &mut u64, count: &mut u64) {
             if meta.is_dir() {
                 dir_size_inner(&entry.path(), total, count);
             } else {
-                *total += meta.len();
+                *total = total.saturating_add(meta.len());
             }
         }
     }
@@ -5389,9 +5692,13 @@ fn locked_versions(
     let Ok((data_name, info_name)) = entry_names(entry) else {
         return (None, None);
     };
-    let identity = crate::fdops::metadata_nofollow_at(guard.files().as_raw_fd(), &data_name)
-        .ok()
-        .map(|metadata| (metadata.dev(), metadata.ino()));
+    let identity = stat_at(
+        guard.files().as_raw_fd(),
+        &data_name,
+        libc::AT_SYMLINK_NOFOLLOW,
+    )
+    .ok()
+    .map(|stat| stat_identity(&stat));
     let version = crate::fdops::metadata_nofollow_at(guard.info().as_raw_fd(), &info_name)
         .ok()
         .filter(fs::Metadata::is_file)
@@ -5880,7 +6187,7 @@ fn copy_staged_at_with_rename(
     publication: Publication,
     rename: impl FnOnce(RawFd, &CStr, RawFd, &CStr) -> io::Result<()>,
 ) -> io::Result<(u64, u64)> {
-    let (staging, identity) = stage_copy_at(src_parent, src_name, staging_parent, source)?;
+    let (staging, identity) = stage_copy_at(src_parent, src_name, staging_parent, source, false)?;
     publish_staged_at(
         staging_parent,
         &staging,
@@ -5894,14 +6201,78 @@ fn copy_staged_at_with_rename(
     Ok(identity)
 }
 
+/// Stage the regular file `src_name` as a hard link in `staging_parent`
+/// instead of a copy, where the two are on one filesystem and the link is
+/// allowed (`protected_hardlinks` refuses a file its user neither owns nor
+/// may write). The link must be the version `source` describes; its ctime
+/// is the link's own doing. None where there is no such link: the caller
+/// copies.
+fn link_stage_at(
+    src_parent: RawFd,
+    src_name: &CStr,
+    staging_parent: RawFd,
+    source: &libc::stat,
+) -> Option<CString> {
+    for attempt in 0u32..64 {
+        let staging = CString::new(format!(
+            "{COPY_STAGE_PREFIX}{}-{}-link{attempt}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.subsec_nanos())
+        ))
+        .ok()?;
+        if unsafe {
+            libc::linkat(
+                src_parent,
+                src_name.as_ptr(),
+                staging_parent,
+                staging.as_ptr(),
+                0,
+            )
+        } != 0
+        {
+            if io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
+                continue;
+            }
+            return None;
+        }
+        let same =
+            stat_at(staging_parent, &staging, libc::AT_SYMLINK_NOFOLLOW).is_ok_and(|staged| {
+                stat_identity(&staged) == stat_identity(source)
+                    && staged.st_mode == source.st_mode
+                    && staged.st_size == source.st_size
+                    && staged.st_mtime == source.st_mtime
+                    && staged.st_mtime_nsec == source.st_mtime_nsec
+            });
+        if !same {
+            // Another file took the name meanwhile, or this one was
+            // rewritten: the copy decides what to make of it.
+            let _ = raw_unlinkat(staging_parent, &staging, 0);
+            return None;
+        }
+        return Some(staging);
+    }
+    None
+}
+
 /// The first half of `copy_staged_at_with_rename`: copy a regular file or
 /// directory tree under a hidden name in `staging_parent`, returning that
 /// name and the copy's identity. Nothing else refers to the copy yet.
+///
+/// `sync_tree_once`: past its first `TREE_FILES_SYNCED_SINGLY` files, a
+/// directory tree is made durable with one sync of the filesystem it is
+/// staged on, once it is complete, instead of an fsync of each file as it
+/// is copied: ten thousand small files were ten thousand journal commits,
+/// minutes on a disk. A small tree keeps the per-file syncs: syncfs also
+/// writes out whatever else is dirty on that filesystem, which can take
+/// seconds on a busy one.
 fn stage_copy_at(
     src_parent: RawFd,
     src_name: &CStr,
     staging_parent: RawFd,
     source: &libc::stat,
+    sync_tree_once: bool,
 ) -> io::Result<(CString, (u64, u64))> {
     let staged = (0u32..64)
         .find_map(|attempt| {
@@ -5915,6 +6286,9 @@ fn stage_copy_at(
             .ok()?;
             let copied = if source.st_mode & libc::S_IFMT == libc::S_IFDIR {
                 let mut tree = TreeCopy::new(staging_parent);
+                if sync_tree_once {
+                    tree.sync_singly = TREE_FILES_SYNCED_SINGLY;
+                }
                 copy_directory_at(
                     src_parent,
                     src_name,
@@ -5925,6 +6299,19 @@ fn stage_copy_at(
                     &mut tree,
                     staging.to_bytes(),
                 )
+                .and_then(|identity| {
+                    if !tree.deferred {
+                        return Ok(identity);
+                    }
+                    #[cfg(test)]
+                    COPY_SYNCS.set((COPY_SYNCS.get().0, COPY_SYNCS.get().1 + 1));
+                    if unsafe { libc::syncfs(staging_parent) } != 0 {
+                        let error = io::Error::last_os_error();
+                        let _ = remove_created_at(staging_parent, &staging, identity);
+                        return Err(error);
+                    }
+                    Ok(identity)
+                })
             } else {
                 copy_regular_at(src_parent, src_name, staging_parent, &staging, source)
             };
@@ -6425,6 +6812,19 @@ fn copy_regular_at(
     dst_name: &CStr,
     expected: &libc::stat,
 ) -> io::Result<(u64, u64)> {
+    copy_regular_synced_at(src_parent, src_name, dst_parent, dst_name, expected, true)
+}
+
+/// `copy_regular_at`, syncing the copy only if `sync` says so: a file of
+/// a tree whose filesystem is synced once (`stage_copy_at`) need not be.
+fn copy_regular_synced_at(
+    src_parent: RawFd,
+    src_name: &CStr,
+    dst_parent: RawFd,
+    dst_name: &CStr,
+    expected: &libc::stat,
+    sync: bool,
+) -> io::Result<(u64, u64)> {
     let src_fd = unsafe {
         libc::openat(
             src_parent,
@@ -6490,6 +6890,11 @@ fn copy_regular_at(
             nosuid,
         )?;
         apply_fd_times(destination.as_raw_fd(), expected)?;
+        if !sync {
+            return Ok(());
+        }
+        #[cfg(test)]
+        COPY_SYNCS.set((COPY_SYNCS.get().0 + 1, COPY_SYNCS.get().1));
         destination.sync_all()
     })();
     drop(destination);
@@ -6667,12 +7072,32 @@ fn verify_snapshot_directory(directory: RawFd, expected: (u64, u64)) -> io::Resu
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Holds of a root's lock that purged a batch of entries, on this thread.
+    static PURGE_BATCHES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// See `stage_copy_at`.
+const TREE_FILES_SYNCED_SINGLY: u32 = 64;
+
+#[cfg(test)]
+thread_local! {
+    /// Copied files synced one by one, and whole-tree syncs, on this thread.
+    static COPY_SYNCS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// One tree copy in progress: the directory that holds the copied tree, and
 /// the copy of each multiply linked source inode made so far. Later links
 /// to the same inode are hard-linked to that copy: copying each one turned a
 /// 100 MiB file with six links into 600 MiB of separate files (#338).
 struct TreeCopy {
     base: RawFd,
+    /// How many more copied files are synced one by one. Past that the
+    /// rest are left to one sync of the filesystem that holds the copy,
+    /// which the caller owes once `deferred` is set.
+    sync_singly: u32,
+    deferred: bool,
     /// Source (device, inode) -> destination path relative to `base`.
     links: std::collections::HashMap<(u64, u64), CString>,
 }
@@ -6681,8 +7106,20 @@ impl TreeCopy {
     fn new(base: RawFd) -> Self {
         Self {
             base,
+            sync_singly: u32::MAX,
+            deferred: false,
             links: std::collections::HashMap::new(),
         }
+    }
+
+    /// Whether the file copied next is synced by itself.
+    fn syncs_next(&mut self) -> bool {
+        if self.sync_singly == 0 {
+            self.deferred = true;
+            return false;
+        }
+        self.sync_singly -= 1;
+        true
     }
 }
 
@@ -6787,14 +7224,17 @@ fn copy_node_at(
             {
                 return Ok(());
             }
-            copy_regular_at(src_parent, src_name, dst_parent, dst_name, &stat)?;
+            let sync = tree.syncs_next();
+            copy_regular_synced_at(src_parent, src_name, dst_parent, dst_name, &stat, sync)?;
             if let Ok(path) = CString::new(dst_path) {
                 tree.links.entry(identity).or_insert(path);
             }
             Ok(())
         }
         libc::S_IFREG => {
-            copy_regular_at(src_parent, src_name, dst_parent, dst_name, &stat).map(|_| ())
+            let sync = tree.syncs_next();
+            copy_regular_synced_at(src_parent, src_name, dst_parent, dst_name, &stat, sync)
+                .map(|_| ())
         }
         libc::S_IFLNK => {
             copy_symlink_at(src_parent, src_name, dst_parent, dst_name, &stat).map(|_| ())
@@ -7453,11 +7893,51 @@ fn normalize_relative(path: &Path) -> io::Result<PathBuf> {
         if parent.as_os_str().is_empty() {
             return Ok(std::env::current_dir()?.join(name));
         }
-        if let Ok(parent) = fs::canonicalize(parent) {
+        if let Ok(parent) = canonical_directory(parent) {
             return Ok(parent.join(name));
         }
     }
     Ok(normalize_path(&std::env::current_dir()?.join(path)))
+}
+
+/// `fs::canonicalize` of an operand's directory. Where the process asked
+/// for it (`config::reuse_local_policy`, the `rm` shim), the answer for the
+/// directory asked about last is reused for that window: realpath costs a
+/// readlink per component, and `rm` asked twice for each of the thousand
+/// operands it was given in one directory. The working directory is part
+/// of the question for a relative one.
+fn canonical_directory(directory: &Path) -> io::Result<PathBuf> {
+    type Resolved = (PathBuf, Option<PathBuf>, std::time::Instant, PathBuf);
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<Resolved>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let window = crate::config::reuse_window();
+    if window.is_zero() {
+        return fs::canonicalize(directory);
+    }
+    let base = if directory.is_absolute() {
+        None
+    } else {
+        Some(std::env::current_dir()?)
+    };
+    let now = std::time::Instant::now();
+    let known = LAST.with_borrow(|last| match last {
+        Some((asked, from, at, resolved))
+            if asked == directory
+                && *from == base
+                && now.saturating_duration_since(*at) < window =>
+        {
+            Some(resolved.clone())
+        }
+        _ => None,
+    });
+    if let Some(resolved) = known {
+        return Ok(resolved);
+    }
+    let resolved = fs::canonicalize(directory)?;
+    LAST.set(Some((directory.to_path_buf(), base, now, resolved.clone())));
+    Ok(resolved)
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -7469,7 +7949,7 @@ fn normalize_path(path: &Path) -> PathBuf {
         return resolved;
     }
     if let Some(parent) = path.parent()
-        && let Ok(canonical_parent) = fs::canonicalize(parent)
+        && let Ok(canonical_parent) = canonical_directory(parent)
     {
         if let Some(file_name) = path.file_name() {
             return canonical_parent.join(file_name);
@@ -7614,7 +8094,7 @@ const PRESSURE_MIN_AGE: chrono::TimeDelta = chrono::TimeDelta::hours(1);
 
 /// Get disk usage percentage for the filesystem containing the given path.
 fn disk_usage_percent(path: &Path) -> Option<f64> {
-    let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).ok()?;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     unsafe {
         let mut stat: libc::statvfs = std::mem::zeroed();
         if libc::statvfs(c_path.as_ptr(), &mut stat) != 0 {
@@ -7630,12 +8110,32 @@ fn disk_usage_percent(path: &Path) -> Option<f64> {
         // unsigned wrap would fabricate a huge "used" and trigger retention
         // purges (#114).
         let used = stat.f_blocks.saturating_sub(stat.f_bfree);
-        let effective_total = used + stat.f_bavail;
-        if effective_total == 0 {
-            return None;
-        }
-        Some((used as f64 / effective_total as f64) * 100.0)
+        usage_percent(used as u64, stat.f_bavail as u64)
     }
+}
+
+/// `used` blocks as a percentage of `used + available`. A filesystem that
+/// reports an absurd `f_bavail` (FUSE daemons do) saturates instead of
+/// wrapping: a wrapped total read as over 100% and purged entries on every
+/// retention pass.
+fn usage_percent(used: u64, available: u64) -> Option<f64> {
+    let effective_total = used.saturating_add(available);
+    if effective_total == 0 {
+        return None;
+    }
+    Some((used as f64 / effective_total as f64) * 100.0)
+}
+
+/// The instant a throttled retention pass is next due. `Instant + Duration`
+/// panics when the sum cannot be represented, and
+/// `auto_purge_interval_secs` is a user-chosen u64 ("never" is commonly
+/// written as a huge number): an unrepresentable deadline is as far away
+/// as this process can express.
+fn not_due_until(now: std::time::Instant, left: std::time::Duration) -> std::time::Instant {
+    const FAR: std::time::Duration = std::time::Duration::from_secs(u32::MAX as u64);
+    now.checked_add(left)
+        .or_else(|| now.checked_add(FAR))
+        .unwrap_or(now)
 }
 
 /// Check if the parent process is in the bypass list.
@@ -10739,6 +11239,58 @@ mod tests {
                 ) && store.check_trash_eligibility(&other).is_ok();
                 unmount(&alias);
                 refused
+            },
+        );
+        assert_ne!(verdict, Some(false));
+    }
+
+    // The supervisor's entry point had the path checks only: under a bind
+    // alias of the trash's parent, info/ went into files/ and a sidecar
+    // became an entry.
+    #[test]
+    fn trash_at_refuses_the_trash_under_another_name() {
+        let base = tempfile::tempdir().unwrap();
+        let share = base.path().join("home/.local/share");
+        fs::create_dir_all(&share).unwrap();
+        let mut config = Config::default();
+        config.never_trash.clear();
+        let store = TrashStore::open_isolated(&share.join("Trash"), config).unwrap();
+        let alias = base.path().join("alias");
+        fs::create_dir(&alias).unwrap();
+        fs::write(share.join("ordinary"), b"data").unwrap();
+        let verdict = crate::mounts::in_private_mounts(
+            "store::tests::trash_at_refuses_the_trash_under_another_name",
+            || {
+                if !mount_at(Some(&share), &alias) {
+                    return false;
+                }
+                let id = store.trash(&share.join("ordinary"), None).unwrap();
+                let sidecar = format!("{id}.trashinfo");
+                let attempt = |directory: &Path, name: &str| {
+                    let parent = fs::File::open(directory).unwrap();
+                    store.trash_at(
+                        parent.as_raw_fd(),
+                        OsStr::new(name),
+                        &directory.join(name),
+                        None,
+                    )
+                };
+                let refused = [
+                    attempt(&alias, "Trash"),
+                    attempt(&alias.join("Trash"), "info"),
+                    attempt(&alias.join("Trash"), "files"),
+                    attempt(&alias.join("Trash/info"), &sidecar),
+                    attempt(&alias.join("Trash/files"), &id),
+                ]
+                .iter()
+                .all(|result| matches!(result, Err(TrashError::Refused(_))));
+                let intact = share.join("Trash/info").join(&sidecar).exists()
+                    && share.join("Trash/files").join(&id).exists();
+                // An ordinary entry beside the trash still goes.
+                fs::write(share.join("neighbour"), b"data").unwrap();
+                let ordinary = attempt(&alias, "neighbour").is_ok();
+                unmount(&alias);
+                refused && intact && ordinary
             },
         );
         assert_ne!(verdict, Some(false));
@@ -15969,6 +16521,43 @@ mod tests {
         }
     }
 
+    // Without RENAME_NOREPLACE a regular file on the store's filesystem is
+    // linked into the trash, not copied: the entry is the file's own inode.
+    #[test]
+    fn a_file_reaches_a_trash_without_rename_noreplace_by_link() {
+        for pinned in [false, true] {
+            let (store, _data, work, _) = test_store();
+            let file = work.path().join("file");
+            fs::write(&file, b"recoverable bytes").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+            let original = fs::metadata(&file).unwrap();
+            NOREPLACE_ERRNO.set(Some(libc::EINVAL));
+            COPY_SYNCS.set((0, 0));
+            let trashed = if pinned {
+                let parent = fs::File::open(work.path()).unwrap();
+                store.trash_at(parent.as_raw_fd(), OsStr::new("file"), &file, None)
+            } else {
+                store.trash(&file, None)
+            };
+            NOREPLACE_ERRNO.set(None);
+            let id = trashed.unwrap_or_else(|error| panic!("pinned={pinned}: {error}"));
+            assert!(!file.exists(), "the source was left behind");
+            let entry = store.find_entry(&id).unwrap();
+            let landed = fs::symlink_metadata(&entry.trashed_path).unwrap();
+            assert_eq!(landed.ino(), original.ino(), "the file was copied");
+            assert_eq!(landed.nlink(), 1);
+            assert_eq!(landed.mode() & 0o7777, 0o640);
+            assert_eq!(COPY_SYNCS.get(), (0, 0), "nothing was copied");
+            assert_eq!(fs::read(&entry.trashed_path).unwrap(), b"recoverable bytes");
+            assert_eq!(
+                leftover_copy_stages(&store.home.join(".trashd")),
+                Vec::<std::ffi::OsString>::new()
+            );
+            assert_eq!(store.restore(&id, None).unwrap(), file);
+            assert_eq!(fs::read(&file).unwrap(), b"recoverable bytes");
+        }
+    }
+
     // store-fs-3: the name in files/ is taken with an exclusive mkdir, so
     // even something that appeared there against every guarantee (the claim
     // in info/, the root lock, the private mode) is never replaced.
@@ -16594,5 +17183,220 @@ mod tests {
                 && fs::read(destination.join("item")).is_ok_and(|data| data == b"payload")
         });
         assert_ne!(outcome, Some(false));
+    }
+
+    #[test]
+    fn an_unrepresentable_purge_deadline_does_not_panic() {
+        let now = std::time::Instant::now();
+        // TOML's largest integer, a natural spelling of "never".
+        let never = std::time::Duration::from_secs(i64::MAX as u64);
+        assert!(not_due_until(now, never) > now);
+        assert!(not_due_until(now, std::time::Duration::from_secs(u64::MAX)) > now);
+        let soon = std::time::Duration::from_secs(60);
+        assert_eq!(not_due_until(now, soon), now + soon);
+    }
+
+    #[test]
+    fn usage_percent_saturates_on_absurd_free_space() {
+        assert_eq!(usage_percent(50, 50), Some(50.0));
+        assert_eq!(usage_percent(0, 0), None);
+        // A wrapped total used to read as far over 100%.
+        let percent = usage_percent(1 << 40, u64::MAX).unwrap();
+        assert!((0.0..=100.0).contains(&percent), "{percent}");
+    }
+
+    #[test]
+    fn an_interrupted_read_is_retried() {
+        struct Interrupted(u8);
+        impl Read for Interrupted {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                if self.0 < 3 {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        let mut buf = [0u8; 4];
+        assert_eq!(read_retrying(&mut Interrupted(0), &mut buf).unwrap(), 1);
+    }
+
+    #[test]
+    fn an_operands_directory_is_resolved_once_within_the_reuse_window() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let (first, second) = (base.join("first"), base.join("second"));
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        // Without a window every question is answered afresh.
+        assert_eq!(normalize_path(&link.join("x")), first.join("x"));
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        assert_eq!(normalize_path(&link.join("x")), second.join("x"));
+        // Within one, the directory asked about last keeps its answer...
+        crate::config::reuse_local_policy(std::time::Duration::from_secs(60));
+        assert_eq!(normalize_path(&link.join("x")), second.join("x"));
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        assert_eq!(normalize_path(&link.join("y")), second.join("y"));
+        // ...and another directory is resolved for itself.
+        assert_eq!(normalize_path(&first.join("z")), first.join("z"));
+        crate::config::reuse_local_policy(std::time::Duration::ZERO);
+        assert_eq!(normalize_path(&link.join("x")), first.join("x"));
+    }
+
+    // A cross-device tree is synced once, with its filesystem, before it
+    // is published; a single file is still synced by itself.
+    #[test]
+    fn a_cross_device_tree_is_synced_once() {
+        let Some(dir) = cross_device_dir("tree-sync") else {
+            eprintln!("SKIP: no tmpfs on another device");
+            return;
+        };
+        let (store, _data) = cross_device_store();
+        let tree = dir.join("tree");
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        for name in ["a", "b", "sub/c", "sub/d"] {
+            fs::write(tree.join(name), name).unwrap();
+        }
+        // A small tree is synced file by file, as a single file is.
+        let small = dir.join("small");
+        fs::create_dir(&small).unwrap();
+        fs::write(small.join("only"), b"only").unwrap();
+        COPY_SYNCS.set((0, 0));
+        store.trash(&small, None).unwrap();
+        assert_eq!(COPY_SYNCS.get(), (1, 0), "(files, trees) synced");
+        let extra = TREE_FILES_SYNCED_SINGLY + 10;
+        for i in 0..extra {
+            fs::write(tree.join(format!("sub/n{i}")), b"n").unwrap();
+        }
+        fs::write(dir.join("single"), b"single").unwrap();
+        COPY_SYNCS.set((0, 0));
+        let id = store.trash(&tree, None).unwrap();
+        assert_eq!(
+            COPY_SYNCS.get(),
+            (TREE_FILES_SYNCED_SINGLY, 1),
+            "(files, trees) synced"
+        );
+        let entry = store.find_entry(&id).unwrap();
+        assert_eq!(
+            fs::read(entry.trashed_path.join("sub/d")).unwrap(),
+            b"sub/d"
+        );
+        assert!(!tree.exists());
+        store.trash(&dir.join("single"), None).unwrap();
+        assert_eq!(
+            COPY_SYNCS.get(),
+            (TREE_FILES_SYNCED_SINGLY + 1, 1),
+            "(files, trees) synced"
+        );
+        // Restoring the tree copies it back file by file, as before.
+        COPY_SYNCS.set((0, 0));
+        store.restore(&id, None).unwrap();
+        assert_eq!(COPY_SYNCS.get(), (4 + extra, 0));
+        assert_eq!(fs::read(tree.join("a")).unwrap(), b"a");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // `trash empty` purges a root's entries under one hold of its lock, an
+    // entry whose data is locked meanwhile by itself, and nothing else.
+    #[test]
+    fn empty_purges_a_roots_entries_in_one_batch() {
+        let (mut store, _data, work, _) = test_store();
+        store.entry_lock_wait = std::time::Duration::from_millis(50);
+        let mut ids = Vec::new();
+        for i in 0..6 {
+            let file = create_file(work.path(), &format!("f{i}"), "payload");
+            ids.push(store.trash(&file, None).unwrap());
+        }
+        let tree = work.path().join("tree");
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        fs::write(tree.join("sub/x"), b"x").unwrap();
+        ids.push(store.trash(&tree, None).unwrap());
+        // One entry is busy: its data is locked, as a compression holds it.
+        let busy = store.find_entry(&ids[2]).unwrap();
+        let held = fs::File::open(&busy.trashed_path).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let entries = store.entries_older_than(None).unwrap();
+        assert_eq!(entries.len(), 7);
+        PURGE_BATCHES.set(0);
+        let (count, failed) = store.empty_entries_reporting(&entries, None);
+        assert_eq!(PURGE_BATCHES.get(), 1);
+        assert_eq!(
+            (count, failed),
+            (6, 1),
+            "the busy entry is reported, not lost"
+        );
+        let left = store.list(None).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, ids[2]);
+        assert_eq!(fs::read(&left[0].trashed_path).unwrap(), b"payload");
+        // Released, it goes with the next empty; one entry needs no batch.
+        drop(held);
+        PURGE_BATCHES.set(0);
+        assert_eq!(store.empty_entries_reporting(&left, None), (1, 0));
+        assert_eq!(PURGE_BATCHES.get(), 0);
+        assert!(store.list(None).unwrap().is_empty());
+        assert_eq!(store.pending_cleanup().unwrap(), 0);
+    }
+
+    // The shim's window also covers which trash root the files of one
+    // directory go to; a directory is always selected for itself.
+    #[test]
+    fn a_directorys_trash_root_is_selected_once_within_the_reuse_window() {
+        let (store, _data, work, _) = test_store();
+        let calls = std::cell::Cell::new(0);
+        let select = |path: &Path, is_dir: bool| {
+            store.selected_trash_dir(9, 1, path, is_dir, || {
+                calls.set(calls.get() + 1);
+                Some(PathBuf::from("/selected"))
+            })
+        };
+        let (a, b) = (work.path().join("a"), work.path().join("b"));
+        // Without a window every operand is selected for.
+        select(&a, false);
+        select(&b, false);
+        assert_eq!(calls.get(), 2);
+        crate::config::reuse_local_policy(std::time::Duration::from_secs(60));
+        assert_eq!(select(&a, false), Some(PathBuf::from("/selected")));
+        assert_eq!(select(&b, false), Some(PathBuf::from("/selected")));
+        assert_eq!(calls.get(), 3, "one selection for the directory");
+        select(&work.path().join("sub/c"), false);
+        assert_eq!(calls.get(), 4, "another directory");
+        select(&a, true);
+        select(&a, true);
+        assert_eq!(calls.get(), 6, "a directory is selected for itself");
+        crate::config::reuse_local_policy(std::time::Duration::ZERO);
+    }
+
+    // Age-based retention purges what expired together the way an `empty`
+    // does: a root's entries under one hold of its lock.
+    #[test]
+    fn retention_purges_expired_entries_in_one_batch() {
+        let (mut store, _data, work, _) = test_store();
+        for i in 0..5 {
+            let file = create_file(work.path(), &format!("old{i}"), "payload");
+            let id = store.trash(&file, None).unwrap();
+            backdate_entry(&store, &id, chrono::Duration::days(10));
+        }
+        let recent = store
+            .trash(&create_file(work.path(), "recent", "payload"), None)
+            .unwrap();
+        store.config.retention.max_age_days = 7;
+        PURGE_BATCHES.set(0);
+        store
+            .auto_purge_in_roots(std::slice::from_ref(&store.home))
+            .unwrap();
+        assert_eq!(PURGE_BATCHES.get(), 1);
+        let left = store.list(None).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, recent);
+        assert_eq!(store.pending_cleanup().unwrap(), 0);
     }
 }

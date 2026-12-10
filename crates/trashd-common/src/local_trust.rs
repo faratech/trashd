@@ -26,18 +26,60 @@ pub(crate) enum LocalConfigFile {
     /// Present but not usable as policy. Like a broken file this stops the
     /// walk: an ancestor's narrower whitelist must not apply instead (#136).
     Ignored(&'static str),
-    /// Trusted contents, still to be parsed.
-    Content(String),
+    /// The trusted policy the caller already parsed (`known`): the same
+    /// file, unchanged since.
+    Unchanged,
+    /// Trusted contents, still to be parsed, and the version they are.
+    Content(String, PolicyVersion),
+}
+
+/// What tells one state of a policy file from the next: the inode, and its
+/// size and times. Writing to it or replacing it changes the status-change
+/// time even where the modification time is set back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PolicyVersion {
+    file: (u64, u64),
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
 }
 
 /// Read `dir/.trashd.toml` if it is a policy this process may trust.
-pub(crate) fn read_local_config(dir: &Path) -> LocalConfigFile {
-    let candidate = dir.join(".trashd.toml");
-    let Ok(name) = std::ffi::CString::new(candidate.as_os_str().as_bytes()) else {
+///
+/// `known` is the version of that file the caller last parsed, if it has
+/// one: a file that still is that version, and still trusted, is not read
+/// again. Every delete under a directory with a policy read and parsed it
+/// anew; what must be fresh is the answer, which the open file's own
+/// metadata gives.
+///
+/// `at` names the same directory another way: an open descriptor of the
+/// directory the walk started in, and how many levels above it `dir` is.
+/// The file is then opened relative to that descriptor (`../../.trashd.toml`)
+/// instead of by its absolute path, whose every component the kernel
+/// looked up again for each of the ancestors asked about. It also asks
+/// about the directory the entry is in, whatever its path says by now.
+pub(crate) fn read_local_config(
+    dir: &Path,
+    known: Option<&PolicyVersion>,
+    at: Option<(std::os::fd::RawFd, usize)>,
+) -> LocalConfigFile {
+    let (base, candidate) = match at {
+        Some((descriptor, above)) if descriptor >= 0 => {
+            let mut relative = "../".repeat(above).into_bytes();
+            relative.extend_from_slice(b".trashd.toml");
+            (descriptor, relative)
+        }
+        _ => (
+            libc::AT_FDCWD,
+            dir.join(".trashd.toml").as_os_str().as_bytes().to_vec(),
+        ),
+    };
+    let Ok(name) = std::ffi::CString::new(candidate) else {
         return LocalConfigFile::Ignored("has an invalid path");
     };
     let fd = unsafe {
-        libc::open(
+        libc::openat(
+            base,
             name.as_ptr(),
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
         )
@@ -63,6 +105,15 @@ pub(crate) fn read_local_config(dir: &Path) -> LocalConfigFile {
     if meta.mode() & 0o022 != 0 {
         return LocalConfigFile::Ignored("is writable by other users");
     }
+    let version = PolicyVersion {
+        file: (meta.dev(), meta.ino()),
+        size: meta.len(),
+        modified: (meta.mtime(), meta.mtime_nsec()),
+        changed: (meta.ctime(), meta.ctime_nsec()),
+    };
+    if known == Some(&version) {
+        return LocalConfigFile::Unchanged;
+    }
     // Size the buffer from fstat: an empty one made a small policy cost a
     // series of growing probe reads (#308).
     let mut bytes = Vec::with_capacity(meta.len().min(MAX_LOCAL_CONFIG_BYTES) as usize + 1);
@@ -74,7 +125,7 @@ pub(crate) fn read_local_config(dir: &Path) -> LocalConfigFile {
             LocalConfigFile::Ignored("is too large")
         }
         Ok(_) => match String::from_utf8(bytes) {
-            Ok(content) => LocalConfigFile::Content(content),
+            Ok(content) => LocalConfigFile::Content(content, version),
             Err(_) => LocalConfigFile::Ignored("is not readable UTF-8 text"),
         },
         Err(_) => LocalConfigFile::Ignored("is not readable UTF-8 text"),
