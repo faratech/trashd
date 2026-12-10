@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-09)
+
+Fixes from a second audit pass and a profile of the per-file cost of
+trashing. `rm` with thousands of operands is several times faster, the
+seccomp supervisor handles deletes with four workers and its watchdog
+answers what a dead supervisor left unanswered, and `trash empty` and
+retention purge in batches. Install the wrapper and preload from the same
+release and restart existing wrapped sessions.
 
 ### Fixed
 

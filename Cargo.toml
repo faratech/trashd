@@ -19,7 +19,7 @@ lto = "thin"
 codegen-units = 1
 
 [workspace.package]
-version = "0.1.16"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT"
